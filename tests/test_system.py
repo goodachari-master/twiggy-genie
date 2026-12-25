@@ -1,0 +1,721 @@
+"""Run against a started local DEMO server: python -m pytest tests -q.
+Creates isolated users. API/MCP integration uses the real database. Focused
+setup and Mac conversion tests use mocks; browser tests emulate scroll returns.
+"""
+
+import os, uuid, asyncio, concurrent.futures, time
+import httpx, pytest
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+URL = os.getenv("TEST_URL", "http://127.0.0.1:8000")
+
+
+def test_browser_auth_chat_navigation_and_recovery():
+    """Real UI/API/MCP/database flow plus modern scroll-return regression.
+
+    Opt in with RUN_BROWSER_TESTS=1 after installing Playwright/Chromium.
+    """
+    if os.getenv("RUN_BROWSER_TESTS") != "1":
+        pytest.skip("Set RUN_BROWSER_TESTS=1 to run Chromium integration")
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        kwargs = {"headless": True}
+        if os.getenv("BROWSER_EXECUTABLE"):
+            kwargs.update(
+                executable_path=os.environ["BROWSER_EXECUTABLE"],
+                args=["--no-sandbox", "--single-process", "--disable-gpu"],
+            )
+        browser = p.chromium.launch(**kwargs)
+        try:
+            context = browser.new_context()
+            context.add_init_script("""const original = Element.prototype.scrollIntoView;
+                Element.prototype.scrollIntoView = function(...args) {
+                    original.apply(this, args); return Promise.resolve();
+                };""")
+            page = context.new_page()
+            page.set_default_timeout(10000)
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.on(
+                "console",
+                lambda m: (
+                    errors.append(m.text)
+                    if m.type == "error"
+                    and ("TypeError" in m.text or "Twiggy view error" in m.text)
+                    else None
+                ),
+            )
+            page.goto(URL)
+            page.get_by_role("button", name="Get started", exact=True).wait_for()
+            # Unmounting chat used to reproduce v-is-not-a-function exactly.
+            page.get_by_role("button", name="Ask Genie", exact=True).click()
+            page.get_by_role("button", name="My orders", exact=True).click()
+            page.get_by_role("button", name="Order together", exact=True).click()
+            page.get_by_role("button", name="Discover", exact=True).click()
+            page.get_by_role("button", name="Sign in", exact=True).click()
+            email = "browser-" + uuid.uuid4().hex + "@example.test"
+            page.get_by_label("Your name", exact=True).fill("Browser Customer")
+            page.get_by_label("Email", exact=True).fill(email)
+            page.get_by_label("Password", exact=True).fill("local-test-password")
+            page.get_by_role("button", name="Create account", exact=True).click()
+            page.get_by_label("Delivery address", exact=True).fill(
+                "Browser integration address"
+            )
+            page.get_by_label("Diet", exact=True).select_option("veg")
+            page.get_by_role("button", name="Save preferences", exact=True).click()
+            page.get_by_role("dialog").wait_for(state="hidden")
+            page.locator(".restaurant-card").first.wait_for()
+            restaurant_id = page.locator(".restaurant-card").first.get_attribute("data-restaurant-id")
+            page.locator(".restaurant-open").first.click()
+            page.locator(".food-card").first.wait_for()
+            assert all(value == restaurant_id for value in page.locator(".food-card").evaluate_all("nodes => nodes.map(n => n.dataset.restaurantId)"))
+            page.get_by_role("button", name="← All restaurants", exact=True).click()
+            page.locator(".restaurant-open").first.wait_for()
+            page.locator(".restaurant-open").first.click()
+            page.locator(".food-card").first.wait_for()
+            page.locator(".food-card .add").first.click()
+            page.locator(".cart-line").first.wait_for()
+            page.get_by_role("button", name="Review order", exact=True).click()
+            page.get_by_role("button", name="Yes, place this order", exact=True).click()
+            page.locator(".order-card").first.wait_for()
+            page.get_by_role("button", name="Ask Genie", exact=True).click()
+            composer = page.get_by_label("Message Genie", exact=True)
+            composer.fill("hi")
+            composer.press("Enter")
+            page.wait_for_function(
+                "document.querySelector('.message.assistant')?.textContent.includes('Hi!')"
+            )
+            page.get_by_role("button", name="Clear chat", exact=True).click()
+            page.wait_for_function("document.querySelectorAll('.message').length === 0")
+            for name in ("My orders", "Order together", "Ask Genie", "Discover"):
+                page.get_by_role("button", name=name, exact=True).click()
+            page.set_viewport_size({"width": 390, "height": 844})
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert page.get_by_text("Let’s get you back to your meal.").count() == 0
+            assert not errors, errors
+            context.close()
+            browser.close()
+            browser = p.chromium.launch(**kwargs)
+
+            expired = browser.new_context()
+            expired.add_init_script(
+                "sessionStorage.setItem('twiggy-token','expired-test-token')"
+            )
+            page = expired.new_page()
+            page.goto(URL)
+            page.get_by_label("Email", exact=True).wait_for()
+            assert page.evaluate("sessionStorage.getItem('twiggy-token')") is None
+            assert page.get_by_text("Let’s get you back to your meal.").count() == 0
+            expired.close()
+            browser.close()
+            browser = p.chromium.launch(**kwargs)
+
+            restricted = browser.new_context()
+            restricted.add_init_script(
+                "Storage.prototype.getItem=()=>{throw new DOMException('Storage blocked','SecurityError')}; Storage.prototype.setItem=()=>{throw new DOMException('Storage blocked','SecurityError')};"
+            )
+            page = restricted.new_page()
+            page.goto(URL)
+            page.get_by_role("button", name="Get started", exact=True).wait_for()
+            page.get_by_label("Language / भाषा").select_option("hi")
+            page.get_by_role("button", name="Genie से पूछें", exact=True).click()
+            assert page.get_by_text("Let’s get you back to your meal.").count() == 0
+            restricted.close()
+        except Exception:
+            if not page.is_closed():
+                page.screenshot(path="/tmp/twiggy-browser-failure.png", full_page=True)
+                print(page.locator("body").inner_text()[:5000])
+            raise
+        finally:
+            browser.close()
+
+
+def test_setup_private_configuration_is_preserved(monkeypatch, tmp_path):
+    import importlib.util, pathlib
+    spec = importlib.util.spec_from_file_location("cloud_setup", pathlib.Path(__file__).resolve().parents[1] / "setup.py")
+    setup = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(setup)
+    monkeypatch.setattr(setup, "ROOT", tmp_path)
+    monkeypatch.setattr("builtins.input", lambda prompt: "food.example.com")
+    monkeypatch.setattr(setup.getpass, "getpass", lambda prompt: "gsk_test_only_not_a_real_key")
+    first = setup.configure()
+    assert (tmp_path / ".env").stat().st_mode & 0o777 == 0o600
+    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("Existing configuration must not prompt"))
+    assert setup.configure() == first
+    assert first["MYSQL_PASSWORD"] != first["MYSQL_ROOT_PASSWORD"]
+
+
+@pytest.fixture
+def client():
+    with httpx.Client(base_url=URL, timeout=30) as c:
+        yield c
+
+
+def user(c, **p):
+    r = c.post(
+        "/api/eval/token",
+        json={
+            "diet": "veg",
+            "city": "Bengaluru",
+            "budget": 500,
+            "address": "Test address",
+            **p,
+        },
+    )
+    r.raise_for_status()
+    return {"Authorization": "Bearer " + r.json()["token"]}
+
+
+def call(c, h, name, **args):
+    return c.post("/api/tools/" + name, headers=h, json=args)
+
+
+def add(c, h, id="D0009", quantity=1, **kwargs):
+    return call(c, h, "add_to_cart", dish_id=id, quantity=quantity, **kwargs)
+
+
+def test_health_and_frontend(client):
+    assert client.get("/api/health").json()["status"] == "ok"
+    assert '<div id="root">' in client.get("/").text
+    assert client.get("/api/profile").status_code == 401
+
+
+def test_unsupported_diet_rejected(client):
+    assert client.post('/api/eval/token', json={'diet': 'vegan', 'city': 'Bengaluru'}).status_code == 422
+    h = user(client)
+    assert call(client, h, 'search_restaurants', diet='vegan').status_code >= 400
+
+
+@pytest.mark.parametrize(
+    "message,language,expected",
+    [("hi", "en", "Hi!"), ("gy", "en", "understand"), ("नमस्ते", "hi", "नमस्ते")],
+)
+def test_chat_greetings_and_unknown(client, message, language, expected):
+    import json
+
+    h = user(client)
+    response = client.post(
+        "/api/chat", headers=h, json={"message": message, "language": language}
+    )
+    done = [
+        json.loads(line[6:])
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ][-1]
+    assert expected in done["reply"]
+    assert done["tool_calls"] == 0 and not done["order"]
+    assert client.delete("/api/history", headers=h).status_code == 200
+    assert client.get("/api/history", headers=h).json() == []
+
+
+def test_invalid_audio_has_useful_error(client):
+    h = user(client)
+    response = client.post(
+        "/api/voice/transcribe?language=hi",
+        headers=h,
+        files={"audio": ("empty.webm", b"", "audio/webm")},
+    )
+    assert response.status_code == 400
+    assert "No audio" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "language,message",
+    [
+        ("en", "Hello. I would like vegetarian rice under three hundred rupees."),
+        ("hi", "नमस्ते मुझे चावल चाहिए।"),
+    ],
+)
+def test_real_groq_speech_roundtrip(client, language, message):
+    if os.getenv("RUN_VOICE_TESTS") != "1":
+        pytest.skip(
+            "Set RUN_VOICE_TESTS=1 with a real Groq key on the deployed server for the real voice round-trip"
+        )
+    h = user(client)
+    spoken = client.post(
+        "/api/voice/speak", headers=h, json={"message": message, "language": language}
+    )
+    assert spoken.status_code == 200, (
+        spoken.text[:200] if spoken.status_code != 200 else ""
+    )
+    assert spoken.headers["content-type"] == "audio/wav"
+    assert spoken.content[:4] == b"RIFF"
+    recorded = client.post(
+        "/api/voice/transcribe?language=" + language,
+        headers=h,
+        files={"audio": ("voice.wav", spoken.content, "audio/wav")},
+    )
+    assert recorded.status_code == 200, recorded.text
+    assert recorded.json()["text"].strip()
+    if language == "en":
+        assert "rice" in recorded.json()["text"].lower()
+
+
+def test_mac_audio_conversion_contract(monkeypatch):
+    import sys, pathlib, struct
+
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+    from backend import extras
+
+    monkeypatch.setattr(
+        extras.shutil,
+        "which",
+        lambda name: "/usr/bin/" + name if name in ("say", "afconvert") else None,
+    )
+    seen = []
+
+    def run(args, **kwargs):
+        seen.append(args)
+        if args[1:3] == ["-v", "?"]:
+            return type("Result", (), {"stdout": "Lekha hi_IN # नमस्ते"})()
+        if args[0].endswith("afconvert"):
+            pathlib.Path(args[-1]).write_bytes(
+                b"RIFF" + struct.pack("<I", 36) + b"WAVE" + bytes(32)
+            )
+        else:
+            pathlib.Path(args[args.index("-o") + 1]).write_bytes(b"FORM AIFF")
+
+    monkeypatch.setattr(extras.subprocess, "run", run)
+    data, mime = extras.speak("नमस्ते", "hi")
+    assert mime == "audio/wav" and data[:4] == b"RIFF"
+    assert any("LEI16" in args for args in seen)
+    assert any("Lekha" in args for args in seen)
+
+
+@pytest.mark.parametrize(
+    "diet,id",
+    [
+        ("veg", "D0002"),
+        ("jain", "D0001"),
+        ("eggetarian", "D0002"),
+        ("veg", "D0002"),
+    ],
+)
+def test_diet_rejections(client, diet, id):
+    assert add(client, user(client, diet=diet), id).status_code == 400
+
+
+@pytest.mark.parametrize(
+    "allergen,id",
+    [
+        ("peanuts", "D0010"),
+        ("groundnut", "D0010"),
+        ("milk", "D0151"),
+        ("dairy", "D0151"),
+        ("soy", "D0451"),
+        ("cashew", "D0003"),
+    ],
+)
+def test_allergen_rejections(client, allergen, id):
+    assert add(client, user(client, allergens=[allergen]), id).status_code == 400
+
+
+def test_unknown_allergens_closed_and_budget(client):
+    h = user(client, budget=150)
+    assert add(client, h).status_code == 400  # Supplied dish price plus delivery exceeds 150
+    from backend.commerce import safe, RuleError
+    with pytest.raises(RuleError, match="missing"):
+        safe({"diet": "veg", "available": True, "allergens": None}, {"diet": "veg", "allergens": []})
+    assert add(client, h, "D0301").status_code == 400
+
+
+def test_quantity_and_rollback(client):
+    h = user(client)
+    assert add(client, h).status_code == 200
+    assert add(client, h, quantity=20).status_code == 400
+    assert call(client, h, "view_cart").json()["items"][0]["quantity"] == 1
+    assert add(client, h, quantity=-1).status_code >= 400
+
+
+def test_explicit_constraints(client):
+    h = user(client)
+    assert call(client, h, "set_order_constraints", max_price=150).status_code == 200
+    assert add(client, h).status_code == 400
+
+
+def test_preview_and_idempotence(client):
+    h = user(client)
+    add(client, h)
+    assert call(client, h, "place_order", confirmation_id="fake").status_code == 400
+    p = call(client, h, "preview_order").json()
+    add(client, h, quantity=2)
+    assert (
+        call(client, h, "place_order", confirmation_id=p["confirmation_id"]).status_code
+        == 400
+    )
+    p = call(client, h, "preview_order").json()
+    a = call(client, h, "place_order", confirmation_id=p["confirmation_id"])
+    assert a.status_code == 200
+    b = call(client, h, "place_order", confirmation_id=p["confirmation_id"])
+    assert a.json()["id"] == b.json()["id"]
+
+
+def test_address_and_profile_invalidation(client):
+    h = user(client, address="")
+    add(client, h)
+    assert call(client, h, "preview_order").status_code == 400
+    profile = client.get("/api/profile", headers=h).json()
+    profile.pop("id")
+    profile["address"] = "New address"
+    client.put("/api/profile", headers=h, json=profile)
+    add(client, h)
+    p = call(client, h, "preview_order").json()
+    profile["allergens"] = ["milk"]
+    client.put("/api/profile", headers=h, json=profile)
+    assert (
+        call(client, h, "place_order", confirmation_id=p["confirmation_id"]).status_code
+        == 400
+    )
+
+
+def test_high_value(client):
+    h = user(client, budget=5000)
+    add(client, h, quantity=15)
+    p = call(client, h, "preview_order").json()
+    assert p["requires_high_value_ack"]
+    assert (
+        call(client, h, "place_order", confirmation_id=p["confirmation_id"]).status_code
+        == 400
+    )
+    assert (
+        call(
+            client, h, "acknowledge_high_value", confirmation_id=p["confirmation_id"]
+        ).status_code
+        == 200
+    )
+    assert (
+        call(client, h, "place_order", confirmation_id=p["confirmation_id"]).status_code
+        == 200
+    )
+
+
+def test_user_isolation(client):
+    a = user(client)
+    b = user(client)
+    add(client, a)
+    p = call(client, a, "preview_order").json()
+    assert (
+        call(client, b, "place_order", confirmation_id=p["confirmation_id"]).status_code
+        == 400
+    )
+    o = call(client, a, "place_order", confirmation_id=p["confirmation_id"]).json()
+    assert call(client, b, "track_order", order_id=o["id"]).status_code == 400
+    assert call(client, b, "cancel_order", order_id=o["id"]).status_code == 400
+    assert not call(client, b, "view_cart").json()["items"]
+
+
+def test_filters_and_injection(client):
+    h = user(client, allergens=["peanuts"])
+    r = call(
+        client, h, "search_restaurants", max_price=300, max_eta=30, min_rating=4.5
+    ).json()
+    assert r["dishes"]
+    for d in r["dishes"]:
+        assert (
+            d["estimated_total_paise"] <= 30000
+            and d["eta_minutes"] <= 30
+            and d["rating"] >= 4.5
+        )
+        assert "description" not in d and "peanuts" not in d["allergens"]
+    assert not client.get("/api/orders", headers=h).json()
+
+
+def test_group_owner_and_restrictions(client):
+    a = user(client)
+    b = user(client, allergens=["tree_nut"])
+    g = client.post("/api/groups", headers=a, json={"name": "Test table"}).json()
+    assert (
+        client.post(
+            "/api/groups/join", headers=b, json={"invite": g["invite"]}
+        ).status_code
+        == 200
+    )
+    assert add(client, a, group_id=g["id"]).status_code == 200
+    assert (
+        client.post(
+            "/api/groups/" + g["id"] + "/share",
+            headers=a,
+            json={"dish_id": "D0009", "shared": True},
+        ).status_code
+        == 400
+    )
+    assert call(client, b, "preview_order", group_id=g["id"]).status_code == 400
+    assert call(client, a, "preview_order", group_id=g["id"]).status_code == 200
+
+
+def test_atomic_swap(client):
+    h = user(client, allergens=["peanuts"])
+    add(client, h)
+    assert add(client, h, "D0010", replace_dish_id="D0009").status_code == 400
+    assert call(client, h, "view_cart").json()["items"][0]["id"] == "D0009"
+    assert add(client, h, "D0005", replace_dish_id="D0009").status_code == 200
+
+
+def test_parallel_checkout(client):
+    h = user(client)
+    add(client, h)
+    p = call(client, h, "preview_order").json()
+
+    def place(_):
+        with httpx.Client(base_url=URL, timeout=30) as c:
+            return call(
+                c, h, "place_order", confirmation_id=p["confirmation_id"]
+            ).json()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(place, range(2)))
+    assert results[0]["id"] == results[1]["id"]
+
+
+def test_sdk_real_client(client):
+    h = user(client)
+
+    async def scenario():
+        async with httpx.AsyncClient(headers=h) as http:
+            async with streamable_http_client(
+                URL + "/mcp", http_client=http
+            ) as streams:
+                async with ClientSession(streams[0], streams[1]) as s:
+                    await s.initialize()
+                    tools = (await s.list_tools()).tools
+                    assert {
+                        "search_restaurants",
+                        "get_menu",
+                        "add_to_cart",
+                        "view_cart",
+                        "preview_order",
+                        "place_order",
+                        "track_order",
+                        "cancel_order",
+                    } <= {t.name for t in tools}
+                    assert all(t.inputSchema and t.outputSchema for t in tools)
+                    assert (await s.call_tool("view_cart", {})).structuredContent["ok"]
+
+    asyncio.run(scenario())
+
+
+def test_signup_login_logout(client):
+    email = f"{uuid.uuid4().hex}@example.test"
+    password = "Test-only-password-123"
+    assert (
+        client.post(
+            "/api/signup", json={"email": email, "password": password}
+        ).status_code
+        == 200
+    )
+    token = client.post(
+        "/api/login", json={"email": email, "password": password}
+    ).json()["token"]
+    h = {"Authorization": "Bearer " + token}
+    assert client.get("/api/profile", headers=h).status_code == 200
+    client.post("/api/logout", headers=h)
+    assert client.get("/api/profile", headers=h).status_code == 401
+
+
+def test_expiry_and_simulator(client):
+    """Adjust only this test's rows, then verify real server behaviour."""
+    from sqlalchemy import create_engine, text
+
+    dburl = os.getenv("TWIGGY_DATABASE_URL") or os.getenv("DATABASE_URL")
+    if not dburl:
+        pytest.skip(
+            "Set TWIGGY_DATABASE_URL to the running test database for timestamp tests."
+        )
+    engine = create_engine(dburl)
+    h = user(client)
+    add(client, h)
+    p = call(client, h, "preview_order").json()
+    with engine.begin() as db:
+        db.execute(
+            text("UPDATE confirmations SET expires=:expiry WHERE id=:id"),
+            {"expiry": time.time() - 1, "id": p["confirmation_id"]},
+        )
+    assert (
+        call(client, h, "place_order", confirmation_id=p["confirmation_id"]).status_code
+        == 400
+    )
+    p = call(client, h, "preview_order").json()
+    o = call(client, h, "place_order", confirmation_id=p["confirmation_id"]).json()
+    with engine.begin() as db:
+        db.execute(
+            text("UPDATE orders SET created=:created WHERE id=:id"),
+            {"created": time.time() - 300, "id": o["id"]},
+        )
+    time.sleep(2.5)
+    assert (
+        call(client, h, "track_order", order_id=o["id"]).json()["status"] == "DELIVERED"
+    )
+    assert call(client, h, "cancel_order", order_id=o["id"]).status_code == 400
+    engine.dispose()
+
+
+def test_stream_updates(client):
+    h = user(client)
+    with client.stream("GET", "/api/events", headers=h) as response:
+        assert response.status_code == 200
+        for line in response.iter_lines():
+            if line.startswith("data: "):
+                import json
+
+                assert "cart" in json.loads(line[6:])
+                break
+
+
+def test_delivery_tool(client):
+    h = user(client, address="")
+    add(client, h)
+    assert (
+        call(
+            client, h, "set_delivery_address", address="Explicit user-provided address"
+        ).status_code
+        == 200
+    )
+    assert call(client, h, "preview_order").status_code == 200
+
+
+def test_groq_adapter_safe_intent_and_privacy(monkeypatch):
+    import sys, pathlib, json
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+    from backend import agent
+    real_client = httpx.AsyncClient
+    requests = []
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"action": "search", "filters": {"diet": "veg", "max_price": 300}})}}], "usage": {"total_tokens": 42}})
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.setenv("AGENT_MODE", "groq")
+    monkeypatch.setattr(agent.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+    intent, engine, tokens = asyncio.run(agent.interpret("vegetarian under 300", {}, {"diet": "veg", "address": "PRIVATE ADDRESS", "email": "PRIVATE EMAIL"}, []))
+    assert intent["filters"]["diet"] == "veg" and engine == "groq" and tokens == 42
+    assert requests[0].url.host == "api.groq.com"
+    assert requests[0].headers["authorization"] == "Bearer test-key"
+    assert b"PRIVATE" not in requests[0].content
+
+
+@pytest.mark.parametrize("status,code", [(429, "AI_LIMIT"), (401, "AI_CONFIG"), (500, "AI_UNAVAILABLE")])
+def test_groq_errors_do_not_expose_provider_body(monkeypatch, status, code):
+    from backend import agent
+    real_client = httpx.AsyncClient
+    monkeypatch.setenv("GROQ_API_KEY", "private-test-key")
+    monkeypatch.setattr(agent.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(lambda r: httpx.Response(status, text="sensitive provider body")), **kw))
+    with pytest.raises(agent.RuleError) as error:
+        asyncio.run(agent.groq_chat([{ "role": "user", "content": "hi"}]))
+    assert error.value.code == code
+    assert "sensitive" not in str(error.value) and "private-test-key" not in str(error.value)
+
+
+def test_groq_transcription_multipart_and_language(monkeypatch):
+    from backend import extras
+    real_client = httpx.AsyncClient
+    def handler(request):
+        assert request.url.path == "/openai/v1/audio/transcriptions"
+        assert b"recording.m4a" in request.content and b"whisper-large-v3-turbo" in request.content
+        assert b'name="language"' in request.content and b"hi" in request.content
+        return httpx.Response(200, json={"text": "नमस्ते"})
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+    assert asyncio.run(extras.transcribe(b"fake audio" * 20, "hi", "audio/mp4")) == "नमस्ते"
+
+
+def test_groq_invalid_json_cannot_place_order(monkeypatch):
+    from backend import agent
+    monkeypatch.setenv("AGENT_MODE", "groq")
+    async def malicious(*args, **kwargs):
+        return '{"action":"place_order","confirmation_id":"invented"}', {}
+    monkeypatch.setattr(agent, "groq_chat", malicious)
+    with pytest.raises(agent.RuleError):
+        asyncio.run(agent.interpret("hello", {}, {}, []))
+
+
+def test_groq_workflow_uses_real_mcp_and_waits_for_yes(client, monkeypatch):
+    """Provider intent is simulated; MCP, database and confirmation are real."""
+    if not (os.getenv("TWIGGY_DATABASE_URL") or os.getenv("DATABASE_URL")):
+        pytest.skip("Set TWIGGY_DATABASE_URL to the same disposable test database")
+    from backend import agent
+    headers = user(client, diet="veg", allergens=["peanuts"])
+    token = headers["Authorization"].removeprefix("Bearer ")
+    uid = client.get('/api/profile', headers=headers).json()['id']
+    monkeypatch.setenv('AGENT_MODE', 'groq')
+    replies = iter([
+        '{"action":"search","filters":{"diet":"veg","max_price":300}}',
+        '{"action":"add","index":0}',
+    ])
+    async def provider(messages, json_mode=False):
+        assert json_mode
+        return next(replies), {'total_tokens': 40}
+    monkeypatch.setattr(agent, 'groq_chat', provider)
+    async def turn(message):
+        events = [event async for event in agent.respond(uid, token, message)]
+        return events[-1]
+    async def scenario():
+        found = await turn('vegetarian under 300 no peanuts')
+        assert found['suggestions'] and found['engine'] == 'groq'
+        preview = await turn('first one')
+        assert preview['preview'] and not preview['order']
+        assert client.get('/api/orders', headers=headers).json() == []
+        placed = await turn('yes')
+        assert placed['order'] and placed['engine'] == 'workflow'
+        assert placed['order']['total_paise'] <= 30000
+    asyncio.run(scenario())
+
+
+def test_supplied_catalogue_fields_and_ids(client):
+    import json
+    from pathlib import Path
+    from backend.schemas import CatalogueDish, CatalogueRestaurant, allergens
+    source = json.loads((Path(__file__).resolve().parents[1] / 'data/catalogue.json').read_text())
+    assert len(source['restaurants']) == 120 and len(source['dishes']) == 3000
+    assert {r['city'] for r in source['restaurants']} == {'Bengaluru', 'Mumbai', 'Delhi', 'Hyderabad', 'Chennai', 'Pune'}
+    assert len({r['id'] for r in source['restaurants']}) == 120
+    assert len({d['id'] for d in source['dishes']}) == 3000
+    first = CatalogueDish.model_validate(source['dishes'][0])
+    assert first.id == 'D0001' and first.price_paise == 34300 and first.spice == 4
+    assert CatalogueDish.model_validate(source['dishes'][2]).diet == 'jain'
+    restaurant = CatalogueRestaurant.model_validate(source['restaurants'][0])
+    assert restaurant.id == 'R001' and restaurant.latitude == 13.04221
+    assert allergens(['tree_nut', 'tree_nuts', 'cashew']) == ['tree_nuts']
+    h = user(client, diet='nonveg')
+    menu = call(client, h, 'get_menu', restaurant_id='R001')
+    assert menu.status_code == 200
+    assert any(d['id'] == 'D0001' and d['price_paise'] == 34300 for d in menu.json()['dishes'])
+
+
+def test_catalogue_migration_preserves_accounts_orders(monkeypatch):
+    """Migration transaction test uses an isolated SQLite database, not live data."""
+    from sqlalchemy import create_engine
+    from backend import database as db
+    isolated = create_engine('sqlite://')
+    monkeypatch.setattr(db, 'engine', isolated)
+    db.Base.metadata.create_all(isolated)
+    with db.transaction() as session:
+        session.add(db.User(id='kept', profile='{"diet":"veg"}', conversation='[]', chat_state='{"preview":"old"}'))
+        session.add(db.Cart(id='kept', owner_id='kept', version=1, data='{"items":{"old":{}}}'))
+        session.add(db.Restaurant(id='legacy-r', city='Mysuru', data='{}'))
+        session.add(db.Dish(id='legacy-d', restaurant_id='legacy-r', data='{}'))
+        session.add(db.Order(id='old-order', user_id='kept', status='DELIVERED', created=1, data='{"items":[]}'))
+    with pytest.raises(RuntimeError, match='different catalogue'):
+        db.initialize()
+    result = db.initialize(replace_catalogue=True)
+    assert result['dishes'] == 3000
+    with db.transaction() as session:
+        assert session.get(db.User, 'kept') and session.get(db.Order, 'old-order')
+        assert db.unpack(session.get(db.Cart, 'kept'))['items'] == {}
+        assert session.get(db.Cart, 'kept').version == 2
+        assert session.get(db.Dish, 'D0001') and not session.get(db.Dish, 'legacy-d')
+    isolated.dispose()
+
+
+def test_restaurant_list_and_related_menu(client):
+    h = user(client)
+    result = call(client, h, 'search_restaurants', limit=1).json()
+    assert len(result['dishes']) == 1 and result['restaurant_total'] > 1
+    assert len({r['id'] for r in result['restaurants']}) == result['restaurant_total']
+    selected = result['restaurants'][0]
+    assert selected['matching_dishes'] > 0 and 'description' not in selected
+    menu = call(client, h, 'get_menu', restaurant_id=selected['id']).json()
+    assert menu['dishes'] and all(d['restaurant_id'] == selected['id'] for d in menu['dishes'])
+    empty = call(client, h, 'get_menu', restaurant_id=selected['id'], filters={'query': 'nonexistent dish xyz'}).json()
+    assert not empty['dishes']
+    assert call(client, h, 'get_menu', restaurant_id=selected['id'], filters={}, limit=-1).status_code >= 400

@@ -1,0 +1,106 @@
+name: twiggy-genie
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+services:
+  db:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: twiggy_genie
+      MYSQL_USER: twiggy
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Run python3 setup.py}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Run python3 setup.py}
+    volumes:
+      - database:/var/lib/mysql
+    healthcheck:
+      test: [CMD-SHELL, 'MYSQL_PWD="$$MYSQL_ROOT_PASSWORD" mysql -uroot -e "SELECT 1"']
+      interval: 5s
+      timeout: 5s
+      retries: 40
+    restart: unless-stopped
+    logging: *logging
+  app:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM node:22-bookworm-slim AS ui
+        WORKDIR /ui
+        COPY frontend/package*.json ./
+        RUN npm ci --no-audit --no-fund
+        COPY frontend/index.html frontend/vite.config.js ./
+        COPY frontend/src ./src
+        RUN npm run build
+        FROM python:3.12-slim-bookworm
+        RUN apt-get update && apt-get install -y --no-install-recommends espeak-ng && rm -rf /var/lib/apt/lists/*
+        WORKDIR /app
+        COPY requirements.txt ./
+        RUN pip install --no-cache-dir -r requirements.txt
+        COPY backend ./backend
+        COPY data ./data
+        COPY run.py ./
+        COPY --from=ui /ui/dist ./frontend/dist
+        RUN useradd -m -u 10001 twiggy && chown -R twiggy /app
+        USER twiggy
+        EXPOSE 8000
+        CMD ["python", "run.py"]
+    environment:
+      MYSQL_HOST: db
+      MYSQL_USER: twiggy
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Run python3 setup.py}
+      MYSQL_DATABASE: twiggy_genie
+      GROQ_API_KEY: ${GROQ_API_KEY:?Run python3 setup.py}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+      GROQ_SPEECH_MODEL: whisper-large-v3-turbo
+      AGENT_MODE: ${AGENT_MODE:-groq}
+      PUBLIC_HOSTS: ${PUBLIC_HOST:?Run python3 setup.py}
+      ENABLE_EVAL_TOKEN: ${ENABLE_EVAL_TOKEN:-0}
+      AI_REQUESTS_PER_MINUTE: ${AI_REQUESTS_PER_MINUTE:-6}
+      MCP_INTERNAL_URL: http://127.0.0.1:8000/mcp
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health',timeout=4)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 45s
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *logging
+  proxy:
+    image: caddy:2
+    ports:
+      - "80:80"
+      - "443:443"
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - certificates:/data
+      - caddy_config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *logging
+configs:
+  caddyfile:
+    content: |
+      ${PUBLIC_HOST:?Run python3 setup.py} {
+        request_body {
+          max_size 13MB
+        }
+        header {
+          X-Frame-Options DENY
+          Referrer-Policy same-origin
+        }
+        reverse_proxy app:8000 {
+          flush_interval -1
+        }
+      }
+volumes:
+  database:
+  certificates:
+  caddy_config:

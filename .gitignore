@@ -1,0 +1,15 @@
+.env
+.venv/
+.venv.previous-*/
+__pycache__/
+.pytest_cache/
+node_modules/
+frontend/dist/
+runtime/
+*.db
+evals/results*.json
+backups/
+*.sql
+*.pem
+.env.*
+!.env.example
