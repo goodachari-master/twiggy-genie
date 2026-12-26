@@ -103,9 +103,9 @@ def dish_view(d, r, p):
     }
 
 
-def search(uid, filters: Search, restaurant_id=None):
+def search(uid, filters: Search, restaurant_id=None, guest_profile=None):
     with transaction() as db:
-        p = user_profile(db, uid)
+        p = guest_profile if guest_profile is not None else user_profile(db, uid)
         out = []
         require(
             not filters.city or filters.city.lower() == p["city"].lower(),
@@ -236,7 +236,7 @@ def quote(db, cart, validate=True):
         p = user_profile(db, cart.owner_id)
         v = dish_view(d, r, p)
         require(
-            r["city"].lower() == p["city"].lower(),
+            not validate or r["city"].lower() == p["city"].lower(),
             "CITY",
             "Restaurant is outside your delivery city.",
         )
@@ -303,6 +303,8 @@ def quote(db, cart, validate=True):
         "address": p["address"],
         "constraints": data.get("constraints", {}),
         "member_totals": totals,
+        "budget_remaining_paise": round(min(p["budget"], ceiling or p["budget"]) * 100) - total,
+        "location_basis": "address" if p.get("latitude") is not None else "city centre",
     }
 
 
@@ -334,27 +336,80 @@ def edit_cart(uid, edit: CartEdit):
         else:
             lines.pop(key, None)
         c.data = dump(data)
-        result = quote(db, c)
+        result = quote(db, c, validate=edit.quantity > 0)
         c.version += 1
         result["version"] = c.version
         return result
 
 
 def constraints(uid, filters: Search):
+    from .agent import merge_filters
     with transaction() as db:
         c = cart_access(db, uid)
         data = unpack(c)
-        data["constraints"] = {
-            k: v
-            for k, v in filters.model_dump().items()
-            if k
-            in ["max_price", "max_eta", "diet", "allergens", "min_spice", "max_spice"]
-            and v is not None
-        }
+        previous = data.get("constraints", {})
+        incoming = {k: v for k, v in filters.model_dump(exclude_unset=True).items()
+                    if k in ("max_price", "max_eta", "diet", "allergens", "min_spice", "max_spice") and v is not None}
+        data["constraints"] = merge_filters(previous, incoming)
+        if data["constraints"] != previous:
+            c.data = dump(data)
+            c.version += 1
+        # Constraints may make an existing cart ineligible. Keep it editable;
+        # preview/place always validate and reject it.
+        return quote(db, c, False)
+
+
+def reset_constraints(uid, expected_version):
+    with transaction() as db:
+        c = cart_access(db, uid)
+        require(c.version == expected_version, "STALE_CART", "Cart changed. Refresh and try again.")
+        data = unpack(c)
+        data["constraints"] = {}
         c.data = dump(data)
-        quote(db, c)
         c.version += 1
-        return quote(db, c)
+        u = lock(db, User, uid)
+        state = unpack(u, "chat_state")
+        for key in ("filters", "preview", "suggestions", "high_prompted"):
+            state.pop(key, None)
+        u.chat_state = dump(state)
+        return quote(db, c, False)
+
+
+def start_new_cart(uid, dish_id, expected_version):
+    with transaction() as db:
+        c = cart_access(db, uid)
+        require(c.version == expected_version, "STALE_CART", "Cart changed. Review it before replacing.")
+        data = unpack(c)
+        data["items"] = {uid + ":" + dish_id: {"dish_id": dish_id, "quantity": 1, "user_id": uid, "shared": False}}
+        c.data = dump(data)
+        result = quote(db, c)  # Failure rolls back the entire replacement.
+        c.version += 1
+        result["version"] = c.version
+        return result
+
+
+def milder_swap(uid, old_id, new_id, expected_version):
+    with transaction() as db:
+        c = cart_access(db, uid)
+        require(c.version == expected_version, "STALE_CART", "Cart changed. Refresh and try again.")
+        data = unpack(c)
+        key = uid + ":" + old_id
+        require(key in data.get("items", {}), "NOT_FOUND", "Choose an item in your own cart.")
+        old, new = unpack(db.get(Dish, old_id)), db.get(Dish, new_id)
+        require(new is not None, "NOT_FOUND", "Replacement not found.")
+        new = unpack(new)
+        require(old["restaurant_id"] == new["restaurant_id"] and new["spice"] < old["spice"], "SPICE", "Choose a milder dish at this restaurant.")
+        line = data["items"].pop(key)
+        line["dish_id"] = new_id
+        data["items"][uid + ":" + new_id] = line
+        limits = data.setdefault("constraints", {})
+        limits["min_spice"] = 0
+        limits["max_spice"] = min(limits.get("max_spice", 5), old["spice"] - 1)
+        c.data = dump(data)
+        result = quote(db, c)
+        c.version += 1
+        result["version"] = c.version
+        return result
 
 
 def delivery_address(uid, address, latitude=None, longitude=None):

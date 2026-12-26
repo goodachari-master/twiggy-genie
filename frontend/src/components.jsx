@@ -18,7 +18,7 @@ import {
   Users,
   ShieldCheck,
 } from "lucide-react";
-import { api, money, speak, tr, getLanguage } from "./api.js";
+import { api, money, speak, tr, getLanguage, stopSpeech, beginRecording, audioState } from "./api.js";
 export function FoodArt({ kind = 0, large = false }) {
   const palette = [
     ["#dfe8cb", "#527445", "#e28c4b"],
@@ -193,9 +193,10 @@ export function FoodCard({ dish, index, onAdd, disabled }) {
             {dish.spice}/5
           </span>
         </div>
+        {dish.location_basis === "city centre" && <small className="muted">{tr("Uses city-centre estimate")}</small>}
         <div className="allergens">
           {tr("Listed allergens:")}{" "}
-          {dish.allergens?.length ? dish.allergens.join(", ") : "none"}
+          {dish.allergens == null ? (getLanguage() === "hi" ? "जानकारी उपलब्ध नहीं" : "unknown — do not assume allergen-free") : dish.allergens.length ? dish.allergens.join(", ") : (getLanguage() === "hi" ? "कोई सूचीबद्ध नहीं" : "none listed")}
         </div>
         <div className="food-bottom">
           <div>
@@ -247,11 +248,13 @@ export function CartPanel({ cart, onEdit, onPreview, busy, group, onShare }) {
                 <div className="cart-line-info">
                   <strong>{d.name}</strong>
                   <small>{money(d.line_total_paise)}</small>
+                  {group && <small>{group.members.find(m => m.id === d.user_id)?.name || "Member"}</small>}
                   {group && (
                     <label className="check">
                       <input
                         type="checkbox"
                         checked={d.shared}
+                        disabled={busy || d.user_id !== group.viewer_id}
                         onChange={(e) => onShare(d, e.target.checked)}
                       />{" "}
                       {tr("Shared dish")}
@@ -259,7 +262,7 @@ export function CartPanel({ cart, onEdit, onPreview, busy, group, onShare }) {
                   )}
                   <div className="quantity">
                     <button
-                      disabled={busy}
+                      disabled={busy || (group && d.user_id !== group.viewer_id)}
                       aria-label={"Remove one " + d.name}
                       onClick={() => onEdit(d, d.quantity - 1)}
                     >
@@ -267,7 +270,7 @@ export function CartPanel({ cart, onEdit, onPreview, busy, group, onShare }) {
                     </button>
                     <span>{d.quantity}</span>
                     <button
-                      disabled={busy}
+                      disabled={busy || (group && d.user_id !== group.viewer_id)}
                       aria-label={"Add one " + d.name}
                       onClick={() => onEdit(d, d.quantity + 1)}
                     >
@@ -278,6 +281,7 @@ export function CartPanel({ cart, onEdit, onPreview, busy, group, onShare }) {
               </div>
             ))}
           </div>
+          {group && <div className="member-totals">{group.members.map(member => <p key={member.id}>{member.name}: {money(cart.member_totals?.[member.id] || 0)}</p>)}</div>}
           <div className="totals">
             <div>
               <span>{tr("Subtotal")}</span>
@@ -296,6 +300,8 @@ export function CartPanel({ cart, onEdit, onPreview, busy, group, onShare }) {
               <strong>{money(cart.total_paise)}</strong>
             </div>
           </div>
+          <p>{tr("Remaining budget")}: {money(cart.budget_remaining_paise)}</p>
+          {cart.location_basis === "city centre" && <p className="cart-note">{tr("Uses city-centre estimate")}</p>}
           <button
             className="primary wide"
             disabled={busy || (group && !group.is_owner)}
@@ -313,13 +319,20 @@ export function CartPanel({ cart, onEdit, onPreview, busy, group, onShare }) {
     </section>
   );
 }
-export function Checkout({ preview, onClose, onConfirm, busy }) {
+export function Checkout({ preview, onClose, onConfirm, busy, onAddress, onRefresh }) {
   const [stage, setStage] = useState(false),
     [ack, setAck] = useState(false);
+  const [now, setNow] = useState(Date.now());
+  React.useEffect(() => {
+    setStage(false); setAck(false); setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [preview.confirmation_id]);
+  const expired = preview.expires_at * 1000 <= now;
   return (
     <Modal
       title={
-        stage ? "Confirm the higher amount" : "A quick check before we order"
+        tr(stage ? "Confirm the higher amount" : "A quick check before we order")
       }
       onClose={onClose}
     >
@@ -361,16 +374,21 @@ export function Checkout({ preview, onClose, onConfirm, busy }) {
       )}
       <button
         className="primary wide"
-        disabled={busy || (stage && !ack)}
+        disabled={busy || expired || (stage && !ack)}
         onClick={() =>
           preview.requires_high_value_ack && !stage
             ? setStage(true)
             : onConfirm(stage)
         }
       >
-        {stage ? "Confirm amount & place order" : "Yes, place this order"}
+        {tr(stage ? "Confirm amount & place order" : "Yes, place this order")}
         <Check size={18} />
       </button>
+      <div className="checkout-actions">
+        <button className="secondary" disabled={busy} onClick={onClose}>{tr("Edit cart")}</button>
+        {onAddress && <button className="secondary" disabled={busy} onClick={onAddress}>{tr("Change address")}</button>}
+        {expired && <button className="secondary" disabled={busy} onClick={onRefresh}>{tr("Preview expired — refresh")}</button>}
+      </div>
       <p className="muted tiny">
         {tr("Demonstration order. No payment is collected.")}
       </p>
@@ -378,97 +396,74 @@ export function Checkout({ preview, onClose, onConfirm, busy }) {
   );
 }
 export function VoiceInput({ onText, onError }) {
-  const [recording, setRecording] = useState(false),
-    [busy, setBusy] = useState(false);
-  const rec = useRef(null);
-  React.useEffect(
-    () => () => {
-      if (rec.current) {
-        rec.current.onstop = null;
-        rec.current.stream.getTracks().forEach((t) => t.stop());
-        if (rec.current.state === "recording") rec.current.stop();
+  const [phase, setPhase] = useState("idle");
+  const session = useRef(null), mounted = useRef(true);
+  React.useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      const job = session.current;
+      session.current = null;
+      if (job) {
+        clearTimeout(job.timer);
+        if (job.recorder) { job.recorder.onstop = null; if (job.recorder.state === "recording") job.recorder.stop(); }
+        job.media?.getTracks().forEach(t => t.stop());
+        job.release();
       }
-    },
-    [],
-  );
+    };
+  }, []);
   async function start() {
+    if (session.current) return;
+    const release = beginRecording();
+    if (!release) return;
+    const job = {release};
+    session.current = job;
+    setPhase("Starting microphone");
+    const cleanup = () => {
+      clearTimeout(job.timer);
+      job.media?.getTracks().forEach(t => t.stop());
+      release();
+    };
     try {
       if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder)
-        throw Error(
-          "Recording requires localhost or HTTPS and a supported browser. On your phone, open the HTTPS link.",
-        );
-      const media = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-      });
-      const mimeType = [
-        "audio/webm;codecs=opus",
-        "audio/mp4",
-        "audio/ogg;codecs=opus",
-      ].find((type) => MediaRecorder.isTypeSupported(type));
-      let recorder;
-      try {
-        recorder = new MediaRecorder(
-          media,
-          mimeType
-            ? {
-                mimeType,
-              }
-            : undefined,
-        );
-      } catch (e) {
-        media.getTracks().forEach((t) => t.stop());
-        throw e;
-      }
-      rec.current = recorder;
-      let chunks = [];
-      recorder.ondataavailable = (e) => chunks.push(e.data);
-      recorder.onstop = async () => {
-        media.getTracks().forEach((t) => t.stop());
-        setRecording(false);
-        setBusy(true);
+        throw Error("Recording needs localhost or HTTPS and a supported browser. You can always type your message.");
+      job.media = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}});
+      if (!mounted.current || session.current !== job) { cleanup(); return; }
+      const mime = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus"].find(t => MediaRecorder.isTypeSupported(t));
+      const rec = job.recorder = new MediaRecorder(job.media, mime ? {mimeType: mime} : undefined);
+      const chunks = [];
+      rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+      rec.onerror = () => { job.failed = true; if (mounted.current) onError(Error("Recording failed. Check microphone permission and try again.")); cleanup(); session.current = null; if (mounted.current) setPhase("idle"); };
+      rec.onstop = async () => {
+        cleanup();
+        if (!mounted.current || job.failed || session.current !== job) return;
+        setPhase("Transcribing");
         try {
           const body = new FormData();
-          body.append(
-            "audio",
-            new Blob(chunks, {
-              type: recorder.mimeType,
-            }),
-            recorder.mimeType.includes("mp4")
-              ? "voice.m4a"
-              : recorder.mimeType.includes("ogg")
-                ? "voice.ogg"
-                : "voice.webm",
-          );
-          onText(
-            (await api("voice/transcribe?language=" + getLanguage(), body))
-              .text,
-          );
-        } catch (e) {
-          onError(e);
-        } finally {
-          setBusy(false);
-        }
+          body.append("audio", new Blob(chunks, {type: rec.mimeType}), rec.mimeType.includes("mp4") ? "voice.m4a" : "voice.webm");
+          const result = await api("voice/transcribe?language=" + getLanguage(), body);
+          if (mounted.current && session.current === job) onText(result.text);
+        } catch (e) { if (mounted.current) onError(e); }
+        finally { if (session.current === job) session.current = null; if (mounted.current) setPhase("idle"); }
       };
-      recorder.start();
-      setRecording(true);
-      setTimeout(() => {
-        if (recorder.state === "recording") recorder.stop();
-      }, 45000);
+      rec.start();
+      setPhase("Recording");
+      job.timer = setTimeout(() => { if (rec.state === "recording") rec.stop(); }, 45000);
     } catch (e) {
-      onError(e);
+      cleanup();
+      if (session.current === job) session.current = null;
+      if (mounted.current) { setPhase("idle"); onError(Error(e.name === "NotAllowedError" ? "Microphone permission was denied. Allow it in your browser settings or type instead." : e.message)); }
     }
   }
-  return (
-    <button
-      type="button"
-      className={"icon " + (recording ? "recording" : "")}
-      disabled={busy}
-      aria-label={recording ? "Stop recording" : "Record voice"}
-      onClick={() => (recording ? rec.current.stop() : start())}
-    >
-      {recording ? <Square size={17} /> : <Mic size={18} />}
+  return <span className="voice-control">
+    <button type="button" className={"icon " + (phase === "Recording" ? "recording" : "")}
+      disabled={phase !== "idle" && phase !== "Recording"}
+      aria-label={tr(phase === "Recording" ? "Stop recording" : "Record voice locally")}
+      onClick={() => phase === "Recording" ? session.current?.recorder.stop() : start()}>
+      {phase === "Recording" ? <Square size={17}/> : <Mic size={18}/>}
     </button>
-  );
+    {phase !== "idle" && <small role="status">{tr(phase)}</small>}
+  </span>;
 }
 export function ChatPanel({
   messages,
@@ -480,6 +475,14 @@ export function ChatPanel({
   compact = false,
 }) {
   const [text, setText] = useState("");
+  const [sound, setSound] = useState(audioState());
+  React.useEffect(() => {
+    const changed = () => setSound(audioState());
+    const failed = e => onError(Error(e.detail));
+    window.addEventListener("twiggy-audio", changed);
+    window.addEventListener("twiggy-audio-error", failed);
+    return () => { window.removeEventListener("twiggy-audio", changed); window.removeEventListener("twiggy-audio-error", failed); stopSpeech(); };
+  }, []);
   const bottom = useRef(null);
   React.useEffect(() => {
     // Effects may return only a cleanup function or undefined. Some browser
@@ -496,8 +499,8 @@ export function ChatPanel({
           <h2>{tr("Meet Genie")}</h2>
           <p>{tr("Your thoughtful food companion")}</p>
         </div>
-        <span className="local-dot">{tr("Online")}</span>
-        <button type="button" className="secondary" onClick={onClear}>
+        <span className="local-dot">{tr("Local")}</span>
+        <button type="button" className="secondary" onClick={() => { stopSpeech(); onClear(); }}>
           {tr("Clear chat")}
         </button>
       </div>
@@ -547,10 +550,11 @@ export function ChatPanel({
             {m.role === "assistant" && m.content && (
               <button
                 className="speak icon"
-                aria-label={tr("Read response aloud")}
-                onClick={() => speak(m.content).catch(onError)}
+                aria-label={tr(sound.key === String(m.id ?? i) + ":" + getLanguage() ? "Stop speech" : "Read response aloud")}
+                disabled={sound.state === "Recording"}
+                onClick={() => sound.key === String(m.id ?? i) + ":" + getLanguage() ? stopSpeech() : speak(m.content, m.id ?? i).catch(onError)}
               >
-                <Volume2 size={14} />
+                {sound.key === String(m.id ?? i) + ":" + getLanguage() ? <Square size={14}/> : <Volume2 size={14} />}
               </button>
             )}
             {m.trace?.length > 0 && (
@@ -571,7 +575,7 @@ export function ChatPanel({
             )}
             {m.engine && (
               <small className="engine">
-                {tr(m.engine === "groq" ? "Groq AI" : "Ordering workflow")} ·{" "}
+                {tr(m.engine === "ollama" ? "Local AI" : "Ordering workflow")} ·{" "}
                 {String(m.engine).includes("fallback")
                   ? tr("Ollama unavailable")
                   : ""}
@@ -581,11 +585,12 @@ export function ChatPanel({
         ))}
         <div ref={bottom} />
       </div>
+      {sound.state !== "idle" && <div className="audio-status" role="status">{tr(sound.state)}{sound.key && <button type="button" className="secondary" onClick={stopSpeech}>{tr("Stop speech")}</button>}</div>}
       <form
         className="chat-compose"
         onSubmit={(e) => {
           e.preventDefault();
-          if (text.trim()) {
+          if (!busy && text.trim()) {
             onSend(text);
             setText("");
           }
@@ -608,7 +613,7 @@ export function ChatPanel({
         </button>
       </form>
       <p className="chat-footnote">
-        {tr("Chat and recordings are sent to Groq. Review your transcript before sending.")}
+        {tr("Voice stays local. Review the transcript before sending.")}
       </p>
     </section>
   );

@@ -1661,3 +1661,18 @@ footer > span {
 .restaurant-details {display:flex;gap:16px;flex-wrap:wrap;font-size:13px;margin-top:18px;color:#435b43}
 .restaurant-banner p {font-size:12px;color:#667460;margin-bottom:0}
 @media(max-width:600px){.restaurant-art{height:160px}.restaurant-copy{padding:16px}.restaurant-banner{padding:16px}.restaurant-details{gap:8px 14px}.restaurant-title h3{font-size:18px}}
+
+/* Accessible controls and compact status on phones and larger screens. */
+.preference-strip {display:flex; flex-wrap:wrap; gap:12px; align-items:center; padding:12px 5%; background:#eef2e8; color:#304438; font-size:.9rem;}
+.preference-strip span {display:inline-flex; align-items:center; gap:5px;}
+.guest-notice {padding:16px; border-radius:16px; background:#eef2e8; margin-bottom:20px;}
+.audio-status {display:flex; gap:12px; align-items:center; padding:8px 20px; color:#355641;}
+.voice-control {display:flex; align-items:center; gap:4px; flex-wrap:wrap; max-width:110px;}
+.voice-control small {font-size:.7rem;}
+button.icon, .quantity button, button.speak {min-width:44px; min-height:44px;}
+button:focus-visible, input:focus-visible, select:focus-visible {outline:3px solid #738c58; outline-offset:3px;}
+.member-totals {padding:8px 0; font-size:.85rem;}
+@media(max-width:600px) {.preference-strip {font-size:.78rem; gap:8px;}.preference-strip button {font-size:.78rem;}.audio-status {padding:8px;}.chat-heading {flex-wrap:wrap;}}
+@media(prefers-reduced-motion:reduce) {* {scroll-behavior:auto!important; animation:none!important; transition:none!important;}}
+
+.checkout-actions {display:flex; flex-wrap:wrap; gap:8px; margin-top:12px;}

@@ -45,6 +45,8 @@ def acknowledge(uid, cid):
             "CONFIRMATION",
             "Confirmation not found.",
         )
+        if cf.order_id:
+            return {"acknowledged": True, "order_id": cf.order_id, "total_paise": unpack(cf, "quote")["total_paise"]}
         c = cart_access(db, uid, cf.cart_id if cf.cart_id != uid else None)
         require(
             cf.expires > time.time() and cf.version == c.version,

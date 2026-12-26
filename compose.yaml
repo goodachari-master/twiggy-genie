@@ -1,26 +1,21 @@
-name: twiggy-genie
-x-logging: &logging
-  driver: json-file
-  options:
-    max-size: "10m"
-    max-file: "3"
+# Optional local container mode; native python3 setup.py remains the default.
+# Uses your host's Ollama. This MySQL volume is separate from native MySQL.
+name: twiggy-local
 services:
   db:
     image: mysql:8.4
     environment:
       MYSQL_DATABASE: twiggy_genie
       MYSQL_USER: twiggy
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Run python3 setup.py}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Run python3 setup.py}
+      MYSQL_PASSWORD: ${DOCKER_MYSQL_PASSWORD:?Set a separate container password in .env}
+      MYSQL_ROOT_PASSWORD: ${DOCKER_MYSQL_ROOT_PASSWORD:?Set a separate container root password in .env}
     volumes:
       - database:/var/lib/mysql
     healthcheck:
       test: [CMD-SHELL, 'MYSQL_PWD="$$MYSQL_ROOT_PASSWORD" mysql -uroot -e "SELECT 1"']
       interval: 5s
-      timeout: 5s
       retries: 40
     restart: unless-stopped
-    logging: *logging
   app:
     build:
       context: .
@@ -44,63 +39,29 @@ services:
         RUN useradd -m -u 10001 twiggy && chown -R twiggy /app
         USER twiggy
         EXPOSE 8000
-        CMD ["python", "run.py"]
+        CMD ["sh", "-c", "python -c 'from faster_whisper import WhisperModel; WhisperModel(\"small\",device=\"cpu\",compute_type=\"int8\")' && python run.py"]
+    ports:
+      - '127.0.0.1:8000:8000'
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
     environment:
+      BIND_HOST: 0.0.0.0
       MYSQL_HOST: db
       MYSQL_USER: twiggy
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Run python3 setup.py}
+      MYSQL_PASSWORD: ${DOCKER_MYSQL_PASSWORD}
       MYSQL_DATABASE: twiggy_genie
-      GROQ_API_KEY: ${GROQ_API_KEY:?Run python3 setup.py}
-      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
-      GROQ_SPEECH_MODEL: whisper-large-v3-turbo
-      AGENT_MODE: ${AGENT_MODE:-groq}
-      PUBLIC_HOSTS: ${PUBLIC_HOST:?Run python3 setup.py}
-      ENABLE_EVAL_TOKEN: ${ENABLE_EVAL_TOKEN:-0}
-      AI_REQUESTS_PER_MINUTE: ${AI_REQUESTS_PER_MINUTE:-6}
+      AGENT_MODE: ollama
+      OLLAMA_URL: http://host.docker.internal:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:4b}
+      WHISPER_MODEL: small
       MCP_INTERNAL_URL: http://127.0.0.1:8000/mcp
-    healthcheck:
-      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health',timeout=4)"]
-      interval: 20s
-      timeout: 5s
-      retries: 5
-      start_period: 45s
+      ENABLE_EVAL_TOKEN: ${ENABLE_EVAL_TOKEN:-0}
+    volumes:
+      - speech-cache:/home/twiggy/.cache
     depends_on:
       db:
         condition: service_healthy
     restart: unless-stopped
-    logging: *logging
-  proxy:
-    image: caddy:2
-    ports:
-      - "80:80"
-      - "443:443"
-    configs:
-      - source: caddyfile
-        target: /etc/caddy/Caddyfile
-    volumes:
-      - certificates:/data
-      - caddy_config:/config
-    depends_on:
-      app:
-        condition: service_healthy
-    restart: unless-stopped
-    logging: *logging
-configs:
-  caddyfile:
-    content: |
-      ${PUBLIC_HOST:?Run python3 setup.py} {
-        request_body {
-          max_size 13MB
-        }
-        header {
-          X-Frame-Options DENY
-          Referrer-Policy same-origin
-        }
-        reverse_proxy app:8000 {
-          flush_interval -1
-        }
-      }
 volumes:
   database:
-  certificates:
-  caddy_config:
+  speech-cache:

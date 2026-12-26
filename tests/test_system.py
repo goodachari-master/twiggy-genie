@@ -134,17 +134,14 @@ def test_browser_auth_chat_navigation_and_recovery():
 
 def test_setup_private_configuration_is_preserved(monkeypatch, tmp_path):
     import importlib.util, pathlib
-    spec = importlib.util.spec_from_file_location("cloud_setup", pathlib.Path(__file__).resolve().parents[1] / "setup.py")
+    spec = importlib.util.spec_from_file_location("local_setup", pathlib.Path(__file__).resolve().parents[1] / "setup.py")
     setup = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(setup)
     monkeypatch.setattr(setup, "ROOT", tmp_path)
-    monkeypatch.setattr("builtins.input", lambda prompt: "food.example.com")
-    monkeypatch.setattr(setup.getpass, "getpass", lambda prompt: "gsk_test_only_not_a_real_key")
-    first = setup.configure()
-    assert (tmp_path / ".env").stat().st_mode & 0o777 == 0o600
-    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("Existing configuration must not prompt"))
-    assert setup.configure() == first
-    assert first["MYSQL_PASSWORD"] != first["MYSQL_ROOT_PASSWORD"]
+    original = "MYSQL_PASSWORD=private\nAGENT_MODE=ollama\n"
+    (tmp_path / ".env").write_text(original)
+    setup.configure_database()
+    assert (tmp_path / ".env").read_text() == original
 
 
 @pytest.fixture
@@ -228,10 +225,10 @@ def test_invalid_audio_has_useful_error(client):
         ("hi", "नमस्ते मुझे चावल चाहिए।"),
     ],
 )
-def test_real_groq_speech_roundtrip(client, language, message):
+def test_real_ollama_speech_roundtrip(client, language, message):
     if os.getenv("RUN_VOICE_TESTS") != "1":
         pytest.skip(
-            "Set RUN_VOICE_TESTS=1 with a real Groq key on the deployed server for the real voice round-trip"
+            "Set RUN_VOICE_TESTS=1 with a real local Whisper and installed system voices for the real voice round-trip"
         )
     h = user(client)
     spoken = client.post(
@@ -575,7 +572,7 @@ def test_delivery_tool(client):
     assert call(client, h, "preview_order").status_code == 200
 
 
-def test_groq_adapter_safe_intent_and_privacy(monkeypatch):
+def test_ollama_adapter_safe_intent_and_privacy(monkeypatch):
     import sys, pathlib, json
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
     from backend import agent
@@ -583,53 +580,53 @@ def test_groq_adapter_safe_intent_and_privacy(monkeypatch):
     requests = []
     def handler(request):
         requests.append(request)
-        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"action": "search", "filters": {"diet": "veg", "max_price": 300}})}}], "usage": {"total_tokens": 42}})
+        return httpx.Response(200, json={"message": {"content": json.dumps({"action": "search", "filters": {"diet": "veg", "max_price": 300}})}, "prompt_eval_count": 20, "eval_count": 22})
     monkeypatch.setenv("GROQ_API_KEY", "test-key")
-    monkeypatch.setenv("AGENT_MODE", "groq")
+    monkeypatch.setenv("AGENT_MODE", "ollama")
     monkeypatch.setattr(agent.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
     intent, engine, tokens = asyncio.run(agent.interpret("vegetarian under 300", {}, {"diet": "veg", "address": "PRIVATE ADDRESS", "email": "PRIVATE EMAIL"}, []))
-    assert intent["filters"]["diet"] == "veg" and engine == "groq" and tokens == 42
-    assert requests[0].url.host == "api.groq.com"
-    assert requests[0].headers["authorization"] == "Bearer test-key"
+    assert intent["filters"]["diet"] == "veg" and engine == "ollama" and tokens == 42
+    assert requests[0].url.host == "127.0.0.1"
+    assert "authorization" not in requests[0].headers
+    assert "format" not in json.loads(requests[0].content) and "response_format" not in json.loads(requests[0].content)
     assert b"PRIVATE" not in requests[0].content
 
 
-@pytest.mark.parametrize("status,code", [(429, "AI_LIMIT"), (401, "AI_CONFIG"), (500, "AI_UNAVAILABLE")])
-def test_groq_errors_do_not_expose_provider_body(monkeypatch, status, code):
+@pytest.mark.parametrize("status,code", [(404, "AI_MODEL"), (400, "AI_OPTIONS"), (500, "AI_OPTIONS")])
+def test_ollama_errors_do_not_expose_provider_body(monkeypatch, status, code):
     from backend import agent
     real_client = httpx.AsyncClient
     monkeypatch.setenv("GROQ_API_KEY", "private-test-key")
     monkeypatch.setattr(agent.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(lambda r: httpx.Response(status, text="sensitive provider body")), **kw))
     with pytest.raises(agent.RuleError) as error:
-        asyncio.run(agent.groq_chat([{ "role": "user", "content": "hi"}]))
+        asyncio.run(agent.ollama_chat([{ "role": "user", "content": "hi"}]))
     assert error.value.code == code
     assert "sensitive" not in str(error.value) and "private-test-key" not in str(error.value)
 
 
-def test_groq_transcription_multipart_and_language(monkeypatch):
+def test_local_transcription_language(monkeypatch):
+    import types, sys
     from backend import extras
-    real_client = httpx.AsyncClient
-    def handler(request):
-        assert request.url.path == "/openai/v1/audio/transcriptions"
-        assert b"recording.m4a" in request.content and b"whisper-large-v3-turbo" in request.content
-        assert b'name="language"' in request.content and b"hi" in request.content
-        return httpx.Response(200, json={"text": "नमस्ते"})
-    monkeypatch.setenv("GROQ_API_KEY", "test-key")
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+    class Model:
+        def transcribe(self, raw, **kwargs):
+            assert kwargs["language"] == "hi"
+            return [types.SimpleNamespace(text="नमस्ते")], None
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=lambda *a, **kw: Model()))
+    monkeypatch.setattr(extras, "_whisper_model", None)
     assert asyncio.run(extras.transcribe(b"fake audio" * 20, "hi", "audio/mp4")) == "नमस्ते"
 
 
-def test_groq_invalid_json_cannot_place_order(monkeypatch):
+def test_ollama_invalid_json_cannot_place_order(monkeypatch):
     from backend import agent
-    monkeypatch.setenv("AGENT_MODE", "groq")
+    monkeypatch.setenv("AGENT_MODE", "ollama")
     async def malicious(*args, **kwargs):
         return '{"action":"place_order","confirmation_id":"invented"}', {}
-    monkeypatch.setattr(agent, "groq_chat", malicious)
+    monkeypatch.setattr(agent, "ollama_chat", malicious)
     with pytest.raises(agent.RuleError):
         asyncio.run(agent.interpret("hello", {}, {}, []))
 
 
-def test_groq_workflow_uses_real_mcp_and_waits_for_yes(client, monkeypatch):
+def test_ollama_workflow_uses_real_mcp_and_waits_for_yes(client, monkeypatch):
     """Provider intent is simulated; MCP, database and confirmation are real."""
     if not (os.getenv("TWIGGY_DATABASE_URL") or os.getenv("DATABASE_URL")):
         pytest.skip("Set TWIGGY_DATABASE_URL to the same disposable test database")
@@ -637,7 +634,7 @@ def test_groq_workflow_uses_real_mcp_and_waits_for_yes(client, monkeypatch):
     headers = user(client, diet="veg", allergens=["peanuts"])
     token = headers["Authorization"].removeprefix("Bearer ")
     uid = client.get('/api/profile', headers=headers).json()['id']
-    monkeypatch.setenv('AGENT_MODE', 'groq')
+    monkeypatch.setenv('AGENT_MODE', 'ollama')
     replies = iter([
         '{"action":"search","filters":{"diet":"veg","max_price":300}}',
         '{"action":"add","index":0}',
@@ -645,13 +642,13 @@ def test_groq_workflow_uses_real_mcp_and_waits_for_yes(client, monkeypatch):
     async def provider(messages, json_mode=False):
         assert json_mode
         return next(replies), {'total_tokens': 40}
-    monkeypatch.setattr(agent, 'groq_chat', provider)
+    monkeypatch.setattr(agent, 'ollama_chat', provider)
     async def turn(message):
         events = [event async for event in agent.respond(uid, token, message)]
         return events[-1]
     async def scenario():
         found = await turn('vegetarian under 300 no peanuts')
-        assert found['suggestions'] and found['engine'] == 'groq'
+        assert found['suggestions'] and found['engine'] == 'ollama'
         preview = await turn('first one')
         assert preview['preview'] and not preview['order']
         assert client.get('/api/orders', headers=headers).json() == []
@@ -719,3 +716,126 @@ def test_restaurant_list_and_related_menu(client):
     empty = call(client, h, 'get_menu', restaurant_id=selected['id'], filters={'query': 'nonexistent dish xyz'}).json()
     assert not empty['dishes']
     assert call(client, h, 'get_menu', restaurant_id=selected['id'], filters={}, limit=-1).status_code >= 400
+
+
+def test_profile_edits_preserve_cart_and_allow_removal(client):
+    h = user(client)
+    add(client, h)
+    before = call(client, h, "view_cart").json()
+    profile = client.get("/api/profile", headers=h).json()
+    profile.pop("id")
+    profile["name"] = "New name"
+    assert client.put("/api/profile", headers=h, json=profile).status_code == 200
+    after = call(client, h, "view_cart").json()
+    assert after["items"] == before["items"] and after["version"] == before["version"]
+    profile["city"] = "Pune"
+    r = client.put("/api/profile", headers=h, json=profile)
+    assert r.status_code == 200 and r.json()["cart_warning"]
+    assert call(client, h, "view_cart").json()["items"]
+    assert call(client, h, "preview_order").status_code == 400
+    assert call(client, h, "add_to_cart", dish_id="D0009", quantity=0).status_code == 200
+
+
+def test_additive_constraints_and_explicit_reset(client):
+    h = user(client, allergens=["peanuts"])
+    assert call(client, h, "set_order_constraints", allergens=["milk"], max_price=300).status_code == 200
+    assert call(client, h, "set_order_constraints", allergens=["soy"], max_price=500).status_code == 200
+    cart = call(client, h, "view_cart").json()
+    assert set(cart["constraints"]["allergens"]) == {"milk", "soy"}
+    assert cart["constraints"]["max_price"] == 300
+    assert call(client, h, "reset_order_preferences", expected_version=cart["version"]).status_code == 200
+    assert call(client, h, "add_to_cart", dish_id="D0010", quantity=1).status_code == 400
+
+
+def test_ambiguous_add_and_preview_question(client, monkeypatch):
+    from backend import agent
+    h = user(client)
+    uid = client.get("/api/profile", headers=h).json()["id"]
+    token = h["Authorization"].removeprefix("Bearer ")
+    monkeypatch.setenv("AGENT_MODE", "ollama")
+    replies = iter([
+        '{"action":"search","filters":{}}',
+        '{"action":"add","index":0}',
+        '{"action":"add","index":0}',
+        '{"action":"conversation","question":"Delivery is included in the displayed total."}',
+    ])
+    async def model(*a, **kw): return next(replies), {}
+    monkeypatch.setattr(agent, "ollama_chat", model)
+    async def turn(text): return [e async for e in agent.respond(uid, token, text)][-1]
+    async def scenario():
+        await turn("find food")
+        unsure = await turn("add something")
+        assert unsure["error_code"] == "AMBIGUOUS"
+        assert not call(client, h, "view_cart").json()["items"]
+        ready = await turn("first one")
+        question = await turn("Does that include delivery?")
+        assert question["preview"]["confirmation_id"] == ready["preview"]["confirmation_id"]
+        assert (await turn("yes"))["order"]
+    asyncio.run(scenario())
+
+
+def test_guest_cannot_mutate_and_menu_matches(client):
+    r = client.post("/api/browse?city=Bengaluru", json={})
+    assert r.status_code == 200 and r.json()["restaurants"]
+    rid = r.json()["restaurants"][0]["id"]
+    menu = client.post("/api/browse?restaurant_id=" + rid, json={}).json()
+    assert menu["dishes"] and all(d["restaurant_id"] == rid for d in menu["dishes"])
+    assert call(client, {}, "start_new_cart", dish_id="D0009", expected_version=0).status_code == 401
+
+
+def test_start_new_cart_is_atomic(client):
+    h = user(client)
+    add(client, h)
+    old = call(client, h, "view_cart").json()
+    assert call(client, h, "start_new_cart", dish_id="D0002", expected_version=old["version"]).status_code == 400
+    assert call(client, h, "view_cart").json() == old
+    assert call(client, h, "start_new_cart", dish_id="D0009", expected_version=old["version"] - 1).status_code == 400
+
+
+def test_location_requires_pair():
+    from backend.schemas import Profile
+    with pytest.raises(ValueError): Profile(latitude=12)
+
+
+def test_audio_exclusive_playback_and_late_response(tmp_path):
+    import pathlib, subprocess, shutil
+    if not shutil.which("node"):
+        pytest.skip("Node is required for audio controller regression")
+    source = (pathlib.Path(__file__).resolve().parents[1] / 'frontend/src/api.js').read_text()
+    controller = source[source.index('let activeSpeech'):source.index('\nlet language')].replace('export ', '')
+    test = r'''
+const vm = require('vm'), assert = require('assert');
+const requests=[], audios=[], revoked=[];
+const context={AbortController,Symbol,Error,String,Event,CustomEvent:Event,token:'test',getLanguage:()=> 'en',
+ document:{querySelectorAll:()=>[]},window:{speechSynthesis:{cancel(){}},addEventListener(){},dispatchEvent(){}},
+ URL:{createObjectURL:()=> 'blob:'+Math.random(),revokeObjectURL:url=>revoked.push(url)},
+ Audio:class{constructor(url){this.url=url;this.playing=false;audios.push(this)}play(){this.playing=true;return Promise.resolve()}pause(){this.playing=false}removeAttribute(){}load(){}},
+ fetch:(url,options)=>new Promise(resolve=>requests.push({options,resolve}))};
+vm.createContext(context);vm.runInContext(CONTROLLER,context);
+const respond=i=>requests[i].resolve({ok:true,blob:async()=>({})});
+(async()=>{
+ const a=context.speak('A','1'); await context.speak('A','1');assert.equal(requests.length,1);
+ respond(0);await a;assert(audios[0].playing);
+ await context.speak('A','1');assert.equal(requests.length,1);
+ const b=context.speak('B','2');assert(!audios[0].playing);assert(requests[0].options.signal.aborted);respond(1);await b;assert(audios[1].playing);
+ const release=context.beginRecording();assert(!audios[1].playing);assert.equal(context.beginRecording(),null);
+ await context.speak('C','3');assert.equal(requests.length,2);release();
+ const stale=context.speak('old','4');const current=context.speak('new','5');respond(3);await current;respond(2);await stale;assert.equal(audios.length,3);
+ context.stopSpeech();assert(audios.every(a=>!a.playing));
+ const pending=context.speak('pending','6');const release2=context.beginRecording();respond(4);await pending;assert.equal(audios.length,3);release2();
+ assert.equal(revoked.length,3);
+})().catch(e=>{console.error(e);process.exitCode=1});
+'''
+    import json
+    subprocess.run(['node', '-e', test.replace('CONTROLLER', json.dumps(controller))], check=True)
+
+
+def test_high_value_retry_after_lost_response(client):
+    h = user(client, budget=5000)
+    add(client, h, quantity=15)
+    cid = call(client, h, 'preview_order').json()['confirmation_id']
+    assert call(client, h, 'acknowledge_high_value', confirmation_id=cid).status_code == 200
+    first = call(client, h, 'place_order', confirmation_id=cid).json()
+    assert call(client, h, 'acknowledge_high_value', confirmation_id=cid).status_code == 200
+    second = call(client, h, 'place_order', confirmation_id=cid).json()
+    assert first['id'] == second['id']

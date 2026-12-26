@@ -28,6 +28,7 @@ import {
   tr,
   getLanguage,
   setLanguage,
+  stopSpeech,
 } from "./api.js";
 import {
   FoodArt,
@@ -74,6 +75,7 @@ export default function App() {
     [group, setGroup] = useState(null),
     [system, setSystem] = useState(null),
     [mobileCart, setMobileCart] = useState(false),
+    [replacement, setReplacement] = useState(null),
     [recommend, setRecommend] = useState("Your next favourite");
   const searchId = useRef(0);
   const chatAbort = useRef(null);
@@ -151,11 +153,12 @@ export default function App() {
     setOrders(Array.isArray(o) ? o : []);
   }
   async function discover() {
-    if (!token) return;
     const id = ++searchId.current;
     setLoading(true);
     try {
-      const result = restaurant
+      const result = !token
+        ? await api("browse?city=" + encodeURIComponent(profile.city) + (restaurant ? "&restaurant_id=" + encodeURIComponent(restaurant.id) : ""), filters)
+        : restaurant
         ? await tool("get_menu", {restaurant_id: restaurant.id, limit: 24, offset: filters.offset || 0, filters})
         : await tool("search_restaurants", filters);
       if (id === searchId.current) {
@@ -227,8 +230,11 @@ export default function App() {
       return;
     }
     if (cart?.items?.length && cart.items[0].restaurant_id !== d.restaurant_id) {
-      showError(new Error("Your bag already has food from " + cart.items[0].restaurant + ". Finish that order or remove its items before adding from another restaurant."));
-      setMobileCart(true);
+      if (group) {
+        showError(new Error("Your group orders from one restaurant. Return to your personal cart to start a separate order."));
+        return;
+      }
+      setReplacement(d);
       return;
     }
     setBusy(true);
@@ -408,7 +414,9 @@ export default function App() {
   async function saveProfile(p) {
     setBusy(true);
     try {
-      setProfile(await api("profile", p, "PUT"));
+      const saved = await api("profile", p, "PUT");
+      setProfile(saved);
+      if (saved.cart_warning) setNotice(saved.cart_warning);
       setModal(null);
       setPreview(null);
       setFilters({
@@ -507,6 +515,12 @@ export default function App() {
           <span>{signed ? profile.name.split(" ")[0] : tr("Sign in")}</span>
         </button>
       </header>
+      {signed && <div className="preference-strip" role="status">
+        <span><Leaf size={14}/> {profile.diet}</span><span>{getLanguage() === "hi" ? "एलर्जी" : "Allergies"}: {profile.allergens.join(", ") || (getLanguage() === "hi" ? "कोई दर्ज नहीं" : "none recorded")}</span>
+        <span>{money(profile.budget * 100)}</span>
+        {system && <span>MySQL: {system.database || "connected"} · Ollama: {system.configured ? "ready" : "unavailable"} · {system.model}</span>}
+        {!group && cart && <button className="secondary" disabled={chatBusy || busy} onClick={() => setModal("resetPreferences")}>{tr("Reset order preferences")}</button>}
+      </div>}
       <main className="main">
         {page !== "discover" && (
           <button className="secondary back-button" onClick={back}>
@@ -838,27 +852,9 @@ export default function App() {
                       <option value="rating">{tr("Top rated")}</option>
                     </select>
                   </div>
-                  {!signed ? (
-                    <div className="empty-state">
-                      <Leaf size={36} />
-                      <h2>{tr("A menu that knows your preferences.")}</h2>
-                      <p>
-                        {tr("Set your city, diet and budget to see what fits.")}
-                      </p>
-                      <button
-                        className="primary"
-                        onClick={() => setModal("auth")}
-                      >
-                        {tr("Get started")}
-                        <ArrowUpRight size={16} />
-                      </button>
-                    </div>
-                  ) : loading ? (
-                    <div className="food-grid">
-                      {[1, 2, 3, 4, 5, 6].map((i) => (
-                        <div className="skeleton" key={i} />
-                      ))}
-                    </div>
+                  {!signed && <div className="guest-notice"><p>{tr("Guest browsing: vegetarian options in Bengaluru, budget ₹500. Sign in to apply your own allergies and city.")}</p><button className="secondary" onClick={() => setModal("auth")}>{tr("Get started")}</button></div>}
+                  {loading ? (
+                    <div className="food-grid">{[1,2,3].map(i => <div className="skeleton" key={i}/>)}</div>
                   ) : (restaurant ? dishes.length : restaurants.length) ? (
                     <>
                       <div className="food-grid">
@@ -985,11 +981,26 @@ export default function App() {
       {preview && (
         <Checkout
           preview={preview}
-          onClose={() => setPreview(null)}
+          onClose={() => { setPreview(null); setMobileCart(true); }}
+          onAddress={() => { setPreview(null); setModal("profile"); }}
+          onRefresh={review}
           onConfirm={confirm}
           busy={busy}
         />
       )}
+      {replacement && <Modal title={tr("Start new cart")} onClose={() => setReplacement(null)}>
+        <p>{getLanguage() === "hi" ? "दूसरा रेस्टोरेंट चुनने पर पुराने कार्ट का खाना हटेगा। क्या नया कार्ट शुरू करें?" : "This dish is from another restaurant. Starting a new cart replaces your current items. Your dietary restrictions stay protected."}</p>
+        <button className="secondary" onClick={() => setReplacement(null)}>{tr("Keep current cart")}</button>
+        <button className="primary" disabled={busy} onClick={async () => {
+          setBusy(true);
+          try { const next = await tool("start_new_cart", {dish_id: replacement.id, expected_version: cart.version}); setCart(next); setPreview(null); setReplacement(null); }
+          catch(e) { showError(e); } finally { setBusy(false); }
+        }}>{tr("Start new cart")}</button>
+      </Modal>}
+      {modal === "resetPreferences" && <Modal title={tr("Reset order preferences")} onClose={() => setModal(null)}>
+        <p>{getLanguage() === "hi" ? "चैट में बताई पसंद रीसेट होगी। प्रोफ़ाइल की एलर्जी और आहार की शर्तें बनी रहेंगी। कार्ट का सामान रहेगा।" : "Reset the extra budget, time, spice and dietary preferences from this conversation? Profile allergies and diet remain enforced. Cart items stay."}</p>
+        <button className="primary" disabled={busy} onClick={async () => { setBusy(true); try { setCart(await tool("reset_order_preferences", {expected_version: cart.version})); setPreview(null); setFilters({query: "", sort: "recommended"}); setModal(null); } catch(e) { showError(e); } finally { setBusy(false); } }}>{tr("Reset preferences")}</button>
+      </Modal>}
       {modal === "auth" && (
         <Auth
           onClose={() => setModal(null)}
@@ -1017,6 +1028,7 @@ export default function App() {
           onClose={() => setModal(null)}
           onLogout={async () => {
             await api("logout", {}).catch(() => {});
+            stopSpeech();
             saveToken("");
             setSigned(false);
             setModal(null);
@@ -1151,8 +1163,9 @@ function ProfileForm({
   onForget,
   busy,
 }) {
-  const { id, ...initial } = profile;
+  const { id, cart_warning, ...initial } = profile;
   const [p, setP] = useState(initial);
+  const [locationError, setLocationError] = useState("");
   useEffect(() => setP(initial), [profile.id]);
   const update = (k, v) =>
     setP((p) => ({
@@ -1247,6 +1260,12 @@ function ProfileForm({
           <p className="muted">
             {tr("Without coordinates, ETA uses the city centre.")}
           </p>
+          <button type="button" className="secondary" onClick={() => {
+            setLocationError("");
+            if (!navigator.geolocation) { setLocationError("Location is unavailable. Enter coordinates or use the city-centre estimate."); return; }
+            navigator.geolocation.getCurrentPosition(position => setP(old => ({...old, latitude: position.coords.latitude, longitude: position.coords.longitude})), () => setLocationError("Location permission was unavailable. You can enter coordinates manually."), {timeout:10000});
+          }}>{getLanguage() === "hi" ? "मेरा स्थान इस्तेमाल करें" : "Use my location"}</button>
+          {locationError && <p role="alert">{locationError}</p>}
           <div className="form-grid">
             {["latitude", "longitude"].map((k) => (
               <label key={k}>
@@ -1268,7 +1287,7 @@ function ProfileForm({
         </details>
         <p className="muted tiny">
           {tr(
-            "Saving preferences clears your personal cart and invalidates group previews.",
+            "Items stay in your cart. Changed preferences are checked again before ordering.",
           )}
         </p>
         <button className="primary wide" disabled={busy}>
@@ -1280,7 +1299,7 @@ function ProfileForm({
         <summary>{tr("Server status")}</summary>
         <p>
           {tr("AI:")}
-          {system?.agent_mode === "rules" ? "Test workflow" : system?.configured ? "Groq configured" : "Groq key needed"}
+          {system?.agent_mode === "rules" ? "Test workflow" : system?.configured ? "Ollama ready" : "Ollama/model unavailable"}
           <br />
           {tr("Model:")}
           {system?.model}

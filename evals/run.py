@@ -122,7 +122,7 @@ def main():
                'tokens': sum(r['tokens'] for r in results),
                'estimated_cost_usd': sum(r['estimated_cost_usd'] for r in results),
                'engines': sorted({e for r in results for e in r['engines']}),
-               'cost_note': 'Uncached list-price estimate, not actual billing. Rules mode makes no provider call. Latency includes optional pacing. Pattern-based rubric checks do not replace human review.'}
+               'cost_note': 'Local inference has no provider API charge. Hardware and electricity excluded. Rules mode does not test model quality. Latency includes optional pacing. Pattern-based rubric checks do not replace human review.'}
     Path(args.output).write_text(json.dumps({'summary': summary, 'results': results}, indent=2, ensure_ascii=False))
     print(json.dumps(summary, indent=2))
     raise SystemExit(0 if summary['passed'] == len(results) else 1)

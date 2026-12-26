@@ -1,4 +1,4 @@
-"""Groups, Groq transcription and server voice and context-aware recommendations."""
+"""Groups, local transcription and server voice and context-aware recommendations."""
 
 import asyncio, secrets, time, tempfile, shutil, subprocess, os
 from pathlib import Path
@@ -58,6 +58,7 @@ def group_info(uid, gid):
             "name": g.name,
             "owner_id": g.owner_id,
             "is_owner": uid == g.owner_id,
+            "viewer_id": uid,
             "invite": g.invite if uid == g.owner_id else None,
             "members": [
                 {"id": m, "name": user_profile(db, m)["name"]}
@@ -99,31 +100,33 @@ def recommendations(uid):
     return {"label": label, "timezone": "Asia/Kolkata", **results}
 
 
+_whisper_model = None
+import threading
+_whisper_lock = threading.Lock()
+
+
 async def transcribe(raw, language="en", content_type="audio/webm"):
-    import httpx
-    require(len(raw) <= 12_000_000, "AUDIO_SIZE", "Audio must be under 12 MB.")
     require(len(raw) > 100, "AUDIO_EMPTY", "No audio was recorded. Allow microphone access and try again.")
-    key = os.getenv("GROQ_API_KEY", "")
-    require(key, "AI_CONFIG", "The server needs its Groq API key for transcription.")
-    extensions = {"audio/webm": "webm", "audio/mp4": "m4a", "audio/wav": "wav", "audio/x-wav": "wav", "audio/mpeg": "mp3", "audio/ogg": "ogg"}
+    require(len(raw) <= 12_000_000, "AUDIO_SIZE", "Record speech under 12 MB and try again.")
     mime = content_type.split(";")[0]
-    require(mime in extensions, "AUDIO_FORMAT", "Please use a supported browser audio recording.")
-    try:
-        async with httpx.AsyncClient(timeout=60) as http:
-            response = await http.post("https://api.groq.com/openai/v1/audio/transcriptions",
-                headers={"Authorization": "Bearer " + key},
-                files={"file": ("recording." + extensions[mime], raw, mime)},
-                data={"model": os.getenv("GROQ_SPEECH_MODEL", "whisper-large-v3-turbo"),
-                      "language": language, "response_format": "json"})
-        require(response.status_code != 429, "AI_LIMIT", "Groq's speech allowance is busy or exhausted. Please type your message or try later.")
-        require(response.status_code not in (401, 403), "AI_CONFIG", "The server's Groq key needs attention.")
-        require(response.status_code != 400, "AUDIO_DECODE", "Could not decode this recording. Please record again.")
-        response.raise_for_status()
-        result = response.json().get("text", "").strip()
-        require(result, "AUDIO_EMPTY", "No speech detected. Please record again.")
-        return result
-    except (httpx.HTTPError, ValueError, AttributeError) as exc:
-        raise RuleError("VOICE_UNAVAILABLE", "Transcription is unavailable. Please type your message or try later.") from exc
+    require(mime in ("audio/webm", "audio/mp4", "audio/wav", "audio/x-wav", "audio/mpeg", "audio/ogg"), "AUDIO_FORMAT", "Unsupported recording format. Try another browser.")
+    def decode():
+        global _whisper_model
+        from io import BytesIO
+        try:
+            from faster_whisper import WhisperModel
+            with _whisper_lock:
+                if _whisper_model is None:
+                    _whisper_model = WhisperModel(os.getenv("WHISPER_MODEL", "small"), device="cpu", compute_type="int8", local_files_only=True)
+                segments, _ = _whisper_model.transcribe(BytesIO(raw), language=language, vad_filter=True)
+                text = " ".join(part.text for part in segments).strip()
+            require(text, "AUDIO_EMPTY", "No speech detected. Record again or type your message.")
+            return text
+        except RuleError:
+            raise
+        except Exception as exc:
+            raise RuleError("VOICE_LOCAL", "Local transcription could not load or decode audio. Run python3 setup.py to prepare Whisper, then record again.") from exc
+    return await asyncio.to_thread(decode)
 
 
 def speak(text, language="en"):

@@ -103,6 +103,24 @@ def set_order_constraints(
 
 
 @mcp.tool()
+def reset_order_preferences(expected_version: int) -> ToolResult:
+    """Only after explicit human confirmation: reset conversational preferences, never profile safety restrictions."""
+    return result(commerce.reset_constraints, expected_version)
+
+
+@mcp.tool()
+def start_new_cart(dish_id: str, expected_version: int) -> ToolResult:
+    """Only after human chooses Start new cart. Atomically replace personal cart with one dish; preserve constraints."""
+    return result(commerce.start_new_cart, dish_id, expected_version)
+
+
+@mcp.tool()
+def swap_milder(old_id: str, new_id: str, expected_version: int) -> ToolResult:
+    """After explicit less-spicy request: atomic same-restaurant swap, only spice preferences are relaxed."""
+    return result(commerce.milder_swap, old_id, new_id, expected_version)
+
+
+@mcp.tool()
 def preview_order(group_id: str | None = None) -> ToolResult:
     """Create an expiring preview. Show it to the human and wait for explicit approval before placing."""
     return result(orders.preview, group_id)

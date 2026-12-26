@@ -56,7 +56,7 @@ async def rule_error(req, exc):
 
 @app.middleware("http")
 async def authenticate(req, call_next):
-    public = ["/api/signup", "/api/login", "/api/eval/token", "/api/health"]
+    public = ["/api/signup", "/api/login", "/api/eval/token", "/api/health", "/api/browse"]
     if req.url.path.startswith("/api/") or req.url.path.startswith("/mcp"):
         if req.url.path not in public:
             token = req.headers.get("authorization", "").removeprefix("Bearer ")
@@ -159,6 +159,12 @@ def logout(req: Request):
     return {"ok": True}
 
 
+@app.post("/api/browse")
+def browse(filters: Search, city: str = "Bengaluru", restaurant_id: str | None = None):
+    profile = Profile(city=city).model_dump()
+    return commerce.search(None, filters, restaurant_id, guest_profile=profile)
+
+
 @app.get("/api/profile")
 def profile(req: Request):
     with transaction() as db:
@@ -169,16 +175,25 @@ def profile(req: Request):
 def update_profile(p: Profile, req: Request):
     with transaction() as db:
         u = lock(db, User, req.state.uid)
+        old = unpack(u, "profile")
         u.profile = p.model_dump_json()
-        u.chat_state = "{}"
+        changed = any(old.get(k) != getattr(p, k) for k in ("city", "diet", "allergens", "budget", "address", "latitude", "longitude"))
         c = lock(db, Cart, u.id)
-        c.version += 1
-        c.data = dump({"items": {}})
-        for g in db.scalars(select(Group).with_for_update()).all():
-            if u.id in unpack(g, "members"):
-                cart = lock(db, Cart, g.id)
-                cart.version += 1
-    return {"id": req.state.uid, **p.model_dump()}
+        if changed:
+            state = unpack(u, "chat_state")
+            state.pop("preview", None)
+            state.pop("high_prompted", None)
+            u.chat_state = dump(state)
+            c.version += 1
+            for g in db.scalars(select(Group).with_for_update()).all():
+                if u.id in unpack(g, "members"):
+                    lock(db, Cart, g.id).version += 1
+        warning = None
+        try:
+            commerce.quote(db, c)
+        except commerce.RuleError as exc:
+            warning = str(exc)
+    return {"id": req.state.uid, **p.model_dump(), "cart_warning": warning}
 
 
 @app.get("/api/health")
@@ -194,13 +209,21 @@ def health():
 
 @app.get("/api/system")
 async def system(req: Request):
-    return {
-        "provider": "groq",
-        "configured": bool(os.getenv("GROQ_API_KEY")),
-        "model": os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
-        "agent_mode": os.getenv("AGENT_MODE", "groq"),
-        "catalogue": catalogue_info,
-    }
+    import httpx
+    model = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
+    reachable, installed = False, False
+    try:
+        async with httpx.AsyncClient(timeout=3, trust_env=False) as http:
+            r = await http.get(os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/") + "/api/tags")
+        r.raise_for_status()
+        reachable = True
+        installed = model in [m.get("name") for m in r.json().get("models", [])]
+    except (httpx.HTTPError, ValueError):
+        pass
+    return {"provider": "ollama", "configured": reachable and installed,
+            "ollama_reachable": reachable, "model_installed": installed,
+            "model": model, "database": "connected", "agent_mode": os.getenv("AGENT_MODE", "ollama"),
+            "catalogue": catalogue_info}
 
 
 @app.post("/api/tools/{name}")

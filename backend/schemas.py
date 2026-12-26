@@ -43,6 +43,12 @@ class Profile(Strict):
     latitude: float | None = Field(default=None, ge=-90, le=90)
     longitude: float | None = Field(default=None, ge=-180, le=180)
 
+    @model_validator(mode="after")
+    def coordinates_pair(self):
+        if (self.latitude is None) != (self.longitude is None):
+            raise ValueError("Provide both latitude and longitude, or leave both empty.")
+        return self
+
     @field_validator("allergens")
     @classmethod
     def normalize(cls, v):

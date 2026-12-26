@@ -26,7 +26,7 @@ function expireSession(usedToken) {
 }
 export async function api(path, body, method) {
   const usedToken = token;
-  const response = await fetch("/api/" + path, {
+  const options = {
     method: method || (body ? "POST" : "GET"),
     headers: {
       Authorization: "Bearer " + token,
@@ -39,7 +39,13 @@ export async function api(path, body, method) {
         ? body
         : JSON.stringify(body)
       : undefined,
-  });
+  };
+  let response;
+  try { response = await fetch("/api/" + path, options); }
+  catch (error) {
+    if (options.method === "GET") response = await fetch("/api/" + path, options);
+    else throw Error("Connection interrupted. Your saved cart is kept. For checkout, retry the same confirmation to avoid duplicate orders.");
+  }
   if (!response.ok) {
     if (response.status === 401 && !["login", "signup"].includes(path))
       expireSession(usedToken);
@@ -95,37 +101,88 @@ export async function stream(path, body, onEvent, signal) {
     }
   }
 }
-export async function speak(text) {
-  const r = await fetch("/api/voice/speak", {
-    method: "POST",
-    headers: {
-      Authorization: "Bearer " + token,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ message: text, language: getLanguage() }),
-  });
-  if (!r.ok) {
-    const d = await r.json();
-    throw Error(d.detail || "Voice unavailable");
+let activeSpeech = null;
+let microphoneOwner = null;
+export const audioState = () => ({key: activeSpeech?.key, state: microphoneOwner ? "Recording" : activeSpeech?.state || "idle"});
+const notifyAudio = () => window.dispatchEvent(new Event("twiggy-audio"));
+
+export function stopSpeech() {
+  const job = activeSpeech;
+  activeSpeech = null;
+  notifyAudio();
+  if (!job) return;
+  job.controller.abort();
+  if (job.audio) {
+    job.audio.onended = null;
+    job.audio.onerror = null;
+    job.audio.pause();
+    job.audio.removeAttribute("src");
+    job.audio.load();
   }
-  const url = URL.createObjectURL(await r.blob());
-  const audio = new Audio(url);
-  audio.onended = () => URL.revokeObjectURL(url);
-  audio.onerror = () => URL.revokeObjectURL(url);
+  if (job.url) URL.revokeObjectURL(job.url);
+}
+
+export function beginRecording() {
+  if (microphoneOwner) return null;
+  const owner = Symbol("microphone");
+  microphoneOwner = owner;
+  notifyAudio();
+  stopSpeech();
+  document.querySelectorAll("audio, video").forEach(media => media.pause());
+  window.speechSynthesis?.cancel();
+  return () => {
+    if (microphoneOwner === owner) { microphoneOwner = null; notifyAudio(); }
+  };
+}
+
+export async function speak(text, messageId = text) {
+  if (microphoneOwner) return;
+  const key = String(messageId) + ":" + getLanguage();
+  if (activeSpeech?.key === key) return;
+  stopSpeech();
+  const job = {key, controller: new AbortController(), audio: null, url: null, state: "Loading speech"};
+  activeSpeech = job;
+  notifyAudio();
   try {
-    await audio.play();
+    const response = await fetch("/api/voice/speak", {
+      method: "POST",
+      headers: {Authorization: "Bearer " + token, "Content-Type": "application/json"},
+      body: JSON.stringify({message: text, language: getLanguage()}),
+      signal: job.controller.signal,
+    });
+    if (activeSpeech !== job) return;
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw Error(error.detail || "Voice unavailable. Please try again.");
+    }
+    const blob = await response.blob();
+    if (activeSpeech !== job || microphoneOwner) return;
+    job.url = URL.createObjectURL(blob);
+    job.audio = new Audio(job.url);
+    const finish = () => { if (activeSpeech === job) stopSpeech(); };
+    job.audio.onended = finish;
+    job.audio.onerror = () => {
+      if (activeSpeech === job) {
+        stopSpeech();
+        window.dispatchEvent(new CustomEvent("twiggy-audio-error", {detail: "Unable to decode speech audio. Check the local system voice."}));
+      }
+    };
+    await job.audio.play();
+    if (activeSpeech === job) { job.state = "Playing"; notifyAudio(); }
   } catch (error) {
-    URL.revokeObjectURL(url);
-    throw Error(
-      "Unable to play local speech. Check the selected system voice and try again.",
-    );
+    if (activeSpeech !== job || error.name === "AbortError") return;
+    stopSpeech();
+    throw error;
   }
 }
+window.addEventListener("pagehide", stopSpeech);
+window.addEventListener("twiggy-session-expired", stopSpeech);
 
 let language =
   readStored("localStorage", "twiggy-language") === "hi" ? "hi" : "en";
 export const getLanguage = () => language;
 export function setLanguage(value) {
+  stopSpeech();
   language = value === "hi" ? "hi" : "en";
   writeStored("localStorage", "twiggy-language", language);
   document.documentElement.lang = value;
@@ -147,12 +204,10 @@ const hindi = {
   "Delivery": "डिलीवरी",
   "Select a supported diet": "समर्थित आहार चुनें",
   "Online": "ऑनलाइन",
-  "Groq AI": "Groq एआई",
   "Ordering workflow": "ऑर्डर प्रक्रिया",
   "Server status": "सर्वर की स्थिति",
   "Read response aloud": "जवाब सुनें",
   "Good food. Thoughtful technology.": "अच्छा खाना। समझदार तकनीक।",
-  "Chat and recordings are sent to Groq. Review your transcript before sending.": "चैट और रिकॉर्डिंग Groq को भेजी जाती हैं। भेजने से पहले लिखा हुआ संदेश जाँचें।",
   Discover: "खोजें",
   "Ask Genie": "Genie से पूछें",
   "My orders": "मेरे ऑर्डर",
@@ -369,4 +424,22 @@ Object.assign(hindi, {
   "“Something spicy, vegetarian,": "“कुछ तीखा, शाकाहारी,",
   "and under ₹300.”": "और ₹300 से कम।”",
   ", above ₹2,000.": ", जो ₹2,000 से अधिक है।",
+});
+
+Object.assign(hindi, {
+  "Playing": "आवाज़ चल रही है", "Loading speech": "आवाज़ तैयार हो रही है", "Stop speech": "आवाज़ रोकें",
+  "Recording": "रिकॉर्डिंग", "Transcribing": "आवाज़ को लिख रहे हैं", "Starting microphone": "माइक्रोफ़ोन शुरू हो रहा है",
+  "Keep current cart": "पुराना कार्ट रखें", "Start new cart": "नया कार्ट शुरू करें",
+  "Reset order preferences": "ऑर्डर की पसंद रीसेट करें", "Reset preferences": "पसंद रीसेट करें",
+  "Remaining budget": "बचा हुआ बजट", "MySQL": "MySQL", "Ollama": "Ollama",
+  "Guest browsing: vegetarian options in Bengaluru, budget ₹500. Sign in to apply your own allergies and city.": "अतिथि: बेंगलुरु में ₹500 तक शाकाहारी विकल्प। अपनी एलर्जी और शहर लागू करने के लिए साइन इन करें।",
+  "Items stay in your cart. Changed preferences are checked again before ordering.": "कार्ट में सामान रहेगा। ऑर्डर से पहले बदली हुई पसंद दोबारा जाँची जाएगी।",
+  "Uses city-centre estimate": "शहर के केंद्र से अनुमान",
+  "Profile restrictions always apply.": "प्रोफ़ाइल की आहार और एलर्जी शर्तें हमेशा लागू हैं।",
+});
+
+Object.assign(hindi, {
+ "Confirm the higher amount": "ज़्यादा राशि की पुष्टि करें", "A quick check before we order": "ऑर्डर से पहले जाँचें",
+ "Confirm amount & place order": "राशि की पुष्टि करके ऑर्डर करें", "Edit cart": "कार्ट बदलें",
+ "Change address": "पता बदलें", "Preview expired — refresh": "विवरण पुराना है — नया देखें",
 });
