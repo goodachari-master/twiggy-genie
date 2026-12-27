@@ -19,3 +19,7 @@ backups/
 ._*
 *.bak
 Twiggy_Vercel_Fixes.py
+.vercel
+.env*
+
+!.env.example
