@@ -137,7 +137,11 @@ def list_orders(uid):
             .where(Order.user_id == uid)
             .order_by(Order.created.desc())
             .limit(30)
+            .with_for_update()
         ).all()
+        # Elapsed-time simulator works even when no server process stays awake.
+        for o in rows:
+            advance(o)
         return [serialize(o) for o in rows]
 
 

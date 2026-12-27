@@ -15,6 +15,11 @@ Settings.model_rebuild()
 hosts = ["127.0.0.1:*", "localhost:*"] + [
     h.strip() for h in os.getenv("PUBLIC_HOSTS", "").split(",") if h.strip()
 ]
+# Vercel supplies these hostnames; never trust an arbitrary incoming Host.
+for variable in ("VERCEL_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+    host = os.getenv(variable, "").strip()
+    if host and host not in hosts:
+        hosts.append(host)
 mcp = FastMCP(
     "Twiggy",
     stateless_http=True,

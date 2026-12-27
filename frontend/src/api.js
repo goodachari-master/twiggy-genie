@@ -97,7 +97,7 @@ export async function stream(path, body, onEvent, signal) {
       const block = buffer.slice(0, cut);
       buffer = buffer.slice(cut + 2);
       for (const line of block.split("\n"))
-        if (line.startsWith("data: ")) onEvent(JSON.parse(line.slice(6)));
+        if (line.startsWith("data: ") && usedToken === token && !signal?.aborted) onEvent(JSON.parse(line.slice(6)));
     }
   }
 }
@@ -109,6 +109,7 @@ const notifyAudio = () => window.dispatchEvent(new Event("twiggy-audio"));
 export function stopSpeech() {
   const job = activeSpeech;
   activeSpeech = null;
+  window.speechSynthesis?.cancel();
   notifyAudio();
   if (!job) return;
   job.controller.abort();
@@ -140,40 +141,24 @@ export async function speak(text, messageId = text) {
   const key = String(messageId) + ":" + getLanguage();
   if (activeSpeech?.key === key) return;
   stopSpeech();
-  const job = {key, controller: new AbortController(), audio: null, url: null, state: "Loading speech"};
+  if (!window.speechSynthesis || !window.SpeechSynthesisUtterance)
+    throw Error("Read aloud is unavailable in this browser. Please read the message instead.");
+  const job = {key, controller: new AbortController(), state: "Playing"};
   activeSpeech = job;
-  notifyAudio();
-  try {
-    const response = await fetch("/api/voice/speak", {
-      method: "POST",
-      headers: {Authorization: "Bearer " + token, "Content-Type": "application/json"},
-      body: JSON.stringify({message: text, language: getLanguage()}),
-      signal: job.controller.signal,
-    });
+  const utterance = new SpeechSynthesisUtterance(String(text));
+  utterance.lang = getLanguage() === "hi" ? "hi-IN" : "en-IN";
+  const voice = speechSynthesis.getVoices().find(v => v.lang.toLowerCase().startsWith(getLanguage()));
+  if (voice) utterance.voice = voice;
+  job.utterance = utterance;
+  utterance.onend = () => { if (activeSpeech === job) stopSpeech(); };
+  utterance.onerror = event => {
     if (activeSpeech !== job) return;
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw Error(error.detail || "Voice unavailable. Please try again.");
-    }
-    const blob = await response.blob();
-    if (activeSpeech !== job || microphoneOwner) return;
-    job.url = URL.createObjectURL(blob);
-    job.audio = new Audio(job.url);
-    const finish = () => { if (activeSpeech === job) stopSpeech(); };
-    job.audio.onended = finish;
-    job.audio.onerror = () => {
-      if (activeSpeech === job) {
-        stopSpeech();
-        window.dispatchEvent(new CustomEvent("twiggy-audio-error", {detail: "Unable to decode speech audio. Check the local system voice."}));
-      }
-    };
-    await job.audio.play();
-    if (activeSpeech === job) { job.state = "Playing"; notifyAudio(); }
-  } catch (error) {
-    if (activeSpeech !== job || error.name === "AbortError") return;
     stopSpeech();
-    throw error;
-  }
+    if (!["canceled", "interrupted"].includes(event.error))
+      window.dispatchEvent(new CustomEvent("twiggy-audio-error", {detail: "Speech failed. Check that an English or Hindi voice is installed in your device settings."}));
+  };
+  notifyAudio();
+  speechSynthesis.speak(utterance);
 }
 window.addEventListener("pagehide", stopSpeech);
 window.addEventListener("twiggy-session-expired", stopSpeech);
@@ -267,7 +252,7 @@ const hindi = {
   "My usual, please": "मेरा पिछला ऑर्डर दिखाएँ",
   "A few things you might love": "आपको ये पसंद आ सकते हैं",
   "A good meal is a conversation away.": "एक बातचीत, और अच्छा खाना।",
-  "Record voice locally": "आवाज़ रिकॉर्ड करें",
+  "Record voice": "आवाज़ रिकॉर्ड करें",
   "Stop recording": "रिकॉर्डिंग रोकें",
   "Read response aloud locally": "जवाब सुनें",
   "Clear chat memory": "चैट यादें साफ़ करें",

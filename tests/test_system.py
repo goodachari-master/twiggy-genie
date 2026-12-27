@@ -146,7 +146,7 @@ def test_setup_private_configuration_is_preserved(monkeypatch, tmp_path):
 
 @pytest.fixture
 def client():
-    with httpx.Client(base_url=URL, timeout=30) as c:
+    with httpx.Client(base_url=URL, timeout=30, trust_env=False) as c:
         yield c
 
 
@@ -456,7 +456,7 @@ def test_parallel_checkout(client):
     p = call(client, h, "preview_order").json()
 
     def place(_):
-        with httpx.Client(base_url=URL, timeout=30) as c:
+        with httpx.Client(base_url=URL, timeout=30, trust_env=False) as c:
             return call(
                 c, h, "place_order", confirmation_id=p["confirmation_id"]
             ).json()
@@ -470,7 +470,7 @@ def test_sdk_real_client(client):
     h = user(client)
 
     async def scenario():
-        async with httpx.AsyncClient(headers=h) as http:
+        async with httpx.AsyncClient(headers=h, trust_env=False) as http:
             async with streamable_http_client(
                 URL + "/mcp", http_client=http
             ) as streams:
@@ -798,36 +798,29 @@ def test_location_requires_pair():
 
 
 def test_audio_exclusive_playback_and_late_response(tmp_path):
-    import pathlib, subprocess, shutil
-    if not shutil.which("node"):
-        pytest.skip("Node is required for audio controller regression")
+    import pathlib, subprocess, json
     source = (pathlib.Path(__file__).resolve().parents[1] / 'frontend/src/api.js').read_text()
     controller = source[source.index('let activeSpeech'):source.index('\nlet language')].replace('export ', '')
-    test = r'''
-const vm = require('vm'), assert = require('assert');
-const requests=[], audios=[], revoked=[];
-const context={AbortController,Symbol,Error,String,Event,CustomEvent:Event,token:'test',getLanguage:()=> 'en',
- document:{querySelectorAll:()=>[]},window:{speechSynthesis:{cancel(){}},addEventListener(){},dispatchEvent(){}},
- URL:{createObjectURL:()=> 'blob:'+Math.random(),revokeObjectURL:url=>revoked.push(url)},
- Audio:class{constructor(url){this.url=url;this.playing=false;audios.push(this)}play(){this.playing=true;return Promise.resolve()}pause(){this.playing=false}removeAttribute(){}load(){}},
- fetch:(url,options)=>new Promise(resolve=>requests.push({options,resolve}))};
-vm.createContext(context);vm.runInContext(CONTROLLER,context);
-const respond=i=>requests[i].resolve({ok:true,blob:async()=>({})});
+    script = r"""
+const vm=require('vm'), assert=require('assert');
+const played=[];let canceled=0;
+const speech={cancel(){canceled++},getVoices(){return []},speak(u){played.push(u)}};
+const Utterance=class {constructor(text){this.text=text}};
+const ctx={AbortController,Symbol,Error,String,Event,CustomEvent:Event,getLanguage:()=> 'en',
+ document:{querySelectorAll:()=>[]},speechSynthesis:speech,SpeechSynthesisUtterance:Utterance,
+ window:{speechSynthesis:speech,SpeechSynthesisUtterance:Utterance,addEventListener(){},dispatchEvent(){}}};
+vm.createContext(ctx);vm.runInContext(CONTROLLER,ctx);
 (async()=>{
- const a=context.speak('A','1'); await context.speak('A','1');assert.equal(requests.length,1);
- respond(0);await a;assert(audios[0].playing);
- await context.speak('A','1');assert.equal(requests.length,1);
- const b=context.speak('B','2');assert(!audios[0].playing);assert(requests[0].options.signal.aborted);respond(1);await b;assert(audios[1].playing);
- const release=context.beginRecording();assert(!audios[1].playing);assert.equal(context.beginRecording(),null);
- await context.speak('C','3');assert.equal(requests.length,2);release();
- const stale=context.speak('old','4');const current=context.speak('new','5');respond(3);await current;respond(2);await stale;assert.equal(audios.length,3);
- context.stopSpeech();assert(audios.every(a=>!a.playing));
- const pending=context.speak('pending','6');const release2=context.beginRecording();respond(4);await pending;assert.equal(audios.length,3);release2();
- assert.equal(revoked.length,3);
+ await ctx.speak('A','1');await ctx.speak('A','1');assert.equal(played.length,1);
+ const before=canceled;await ctx.speak('B','2');assert(canceled>before);assert.equal(played.length,2);
+ played[0].onend();assert.equal(vm.runInContext('audioState()',ctx).key,'2:en');
+ const release=ctx.beginRecording();assert.equal(vm.runInContext('audioState()',ctx).state,'Recording');
+ await ctx.speak('C','3');assert.equal(played.length,2);assert.equal(ctx.beginRecording(),null);
+ release();await ctx.speak('C','3');assert.equal(played.length,3);
+ ctx.stopSpeech();assert.equal(vm.runInContext('audioState()',ctx).state,'idle');
 })().catch(e=>{console.error(e);process.exitCode=1});
-'''
-    import json
-    subprocess.run(['node', '-e', test.replace('CONTROLLER', json.dumps(controller))], check=True)
+"""
+    subprocess.run(['node','-e',script.replace('CONTROLLER',json.dumps(controller))],check=True)
 
 
 def test_high_value_retry_after_lost_response(client):
@@ -1016,3 +1009,59 @@ def test_cloud_output_cap_and_compact_context(monkeypatch):
     assert len(context["recent"]) == 4 and all(len(m["content"]) <= 384 for m in context["recent"])
     assert context["filters"]["allergens"] == ["peanuts"] and context["profile"]["allergens"] == ["milk"]
     assert "UNTRUSTED" not in str(calls) and "INJECTION" not in str(calls) and "SAVED PRIVATE" not in str(calls)
+
+@pytest.mark.parametrize('invalid_body', [None, [], {'choices': [None]}])
+def test_cloud_malformed_envelope_uses_fallback(monkeypatch, invalid_body):
+    seen = []
+    def handler(req):
+        provider = 'groq' if 'groq.com' in str(req.url) else 'cloudflare'
+        seen.append(provider)
+        return httpx.Response(200, json=invalid_body if provider == 'groq' else cloud_reply('cloudflare'))
+    agent = configure_cloud_mock(monkeypatch, handler)
+    content, usage = asyncio.run(agent.cloud_chat([], json_mode=True))
+    assert seen == ['groq', 'cloudflare']
+    assert usage['provider'] == 'cloudflare'
+
+
+def test_vercel_inprocess_mcp_new_restrictions_and_elapsed_orders(monkeypatch):
+    """Real ASGI/MCP/DB flow, model intents mocked; no localhost MCP service."""
+    from fastapi.testclient import TestClient
+    from backend import agent, orders
+    from backend.app import app
+    from backend.database import transaction, User, Order, unpack, dump
+    monkeypatch.setenv('VERCEL', '1')
+    monkeypatch.setenv('ENABLE_EVAL_TOKEN', '1')
+    with TestClient(app) as c:
+        h = user(c, diet='nonveg', budget=5000)
+        uid = c.get('/api/profile', headers=h).json()['id']
+        result = call(c, h, 'search_restaurants', limit=100).json()
+        selected = next(d for d in result['dishes'] if d['allergens'])
+        allergen = selected['allergens'][0]
+        with transaction() as db:
+            u = db.get(User, uid)
+            u.chat_state = dump({'suggestions': [selected], 'filters': {}})
+        async def interpreted(*args, **kwargs):
+            return {'action': 'add', 'quantity': 1, 'filters': {'allergens': [allergen]}}, 'mock', 0
+        monkeypatch.setattr(agent, 'interpret', interpreted)
+        response = c.post('/api/chat', headers=h, json={'message': 'first one but no ' + allergen})
+        assert response.status_code == 200
+        assert call(c, h, 'view_cart').json()['items'] == []
+        assert c.get('/api/orders', headers=h).json() == []
+        h2 = user(c, budget=5000)
+        assert add(c, h2).status_code == 200
+        async def quantity(*args, **kwargs):
+            return {'action': 'quantity', 'quantity': 2, 'filters': {'max_price': 1}}, 'mock', 0
+        monkeypatch.setattr(agent, 'interpret', quantity)
+        response = c.post('/api/chat', headers=h2, json={'message': 'make it two under one rupee'})
+        cart = call(c, h2, 'view_cart').json()
+        assert cart['items'][0]['quantity'] == 1
+        # Existing order stages progress on reads without the background worker.
+        h3 = user(c, budget=5000)
+        assert add(c, h3).status_code == 200
+        cid = call(c, h3, 'preview_order').json()['confirmation_id']
+        placed = call(c, h3, 'place_order', confirmation_id=cid).json()
+        with transaction() as db:
+            o = db.get(Order, placed['id'])
+            o.created -= 1000
+        assert c.get('/api/orders', headers=h3).json()[0]['status'] == 'DELIVERED'
+        assert c.get('/mcp').status_code == 401

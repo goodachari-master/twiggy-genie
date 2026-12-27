@@ -1,0 +1,11 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "fastapi",
+  "buildCommand": "npm --prefix frontend ci && npm --prefix frontend run build",
+  "functions": {
+    "app.py": {
+      "maxDuration": 120,
+      "excludeFiles": "{.env,.env.*,runtime/**,.venv/**,tests/**,evals/**,frontend/node_modules/**,*.bak,Twiggy_*Fixes.py}"
+    }
+  }
+}

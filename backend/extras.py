@@ -106,6 +106,7 @@ _whisper_lock = threading.Lock()
 
 
 async def transcribe(raw, language="en", content_type="audio/webm"):
+    require(not os.getenv("VERCEL"), "VOICE_BROWSER", "Use browser voice input or type your message on the hosted app.")
     require(len(raw) > 100, "AUDIO_EMPTY", "No audio was recorded. Allow microphone access and try again.")
     require(len(raw) <= 12_000_000, "AUDIO_SIZE", "Record speech under 12 MB and try again.")
     mime = content_type.split(";")[0]
@@ -130,6 +131,7 @@ async def transcribe(raw, language="en", content_type="audio/webm"):
 
 
 def speak(text, language="en"):
+    require(not os.getenv("VERCEL"), "VOICE_BROWSER", "Use the browser read-aloud button on the hosted app.")
     text = text[:1500]
     command = shutil.which("say") or shutil.which("espeak-ng") or shutil.which("espeak")
     require(

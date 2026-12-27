@@ -1,0 +1,17 @@
+.env
+.env.*
+.git
+.venv
+.venv.*
+**/node_modules
+**/__pycache__
+runtime
+backups
+*.sql
+*.pem
+*.bak
+**/*.bak
+.DS_Store
+Twiggy_*Fixes.py
+**/._*
+__MACOSX

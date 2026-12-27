@@ -35,15 +35,17 @@ def limit_ai(uid):
 @asynccontextmanager
 async def lifespan(app):
     global catalogue_info
-    catalogue_info = initialize()
-    worker = asyncio.create_task(orders.simulator())
+    catalogue_info = await asyncio.to_thread(initialize, read_only=bool(os.getenv("VERCEL")))
+    worker = None if os.getenv("VERCEL") else asyncio.create_task(orders.simulator())
     async with mcp.session_manager.run():
         try:
             yield
         finally:
-            worker.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await worker
+            if worker is not None:
+                worker.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker
+            engine.dispose()
 
 
 app = FastAPI(title="Twiggy + Genie", lifespan=lifespan)
@@ -283,7 +285,7 @@ async def chat(p: Chat, req: Request):
 async def events(req: Request, group_id: str | None = None):
     async def stream():
         previous = None
-        for _ in range(120):
+        for _ in range(10):
             if await req.is_disconnected():
                 break
             try:

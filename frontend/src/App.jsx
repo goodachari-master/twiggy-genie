@@ -1030,7 +1030,14 @@ export default function App() {
           onSave={saveProfile}
           onClose={() => setModal(null)}
           onLogout={async () => {
+            chatAbort.current?.abort();
+            searchId.current++;
             await api("logout", {}).catch(() => {});
+            setProfile(blankProfile);
+            setPreview(null);
+            setRestaurant(null);
+            setRestaurants([]);
+            setChatBusy(false);
             stopSpeech();
             saveToken("");
             setSigned(false);

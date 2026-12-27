@@ -15,11 +15,16 @@ _usage = ContextVar("local_usage", default=None)
 @asynccontextmanager
 async def client(token):
     try:
+        # Same official MCP client/protocol, without a localhost socket or a
+        # second public Function invocation. ASGITransport preserves auth.
+        from .app import app
+        remote = os.getenv("MCP_INTERNAL_URL") if not os.getenv("VERCEL") else None
         async with httpx.AsyncClient(
+            transport=None if remote else httpx.ASGITransport(app=app),
             headers={"Authorization": "Bearer " + token}, timeout=60, trust_env=False
         ) as http:
             async with streamable_http_client(
-                os.getenv("MCP_INTERNAL_URL", "http://127.0.0.1:8000/mcp"),
+                remote or "http://127.0.0.1:8000/mcp",
                 http_client=http,
             ) as streams:
                 async with ClientSession(streams[0], streams[1]) as session:
@@ -327,9 +332,11 @@ async def cloud_chat(messages, json_mode=False):
                     continue
                 response.raise_for_status()
                 body = response.json()
+                require(isinstance(body, dict), "AI_RESPONSE", "Invalid provider response.")
                 if name == "cloudflare":
                     require(body.get("success") is not False, "AI_RESPONSE", "Cloudflare could not complete the request.")
                     body = body.get("result", body)
+                require(isinstance(body, dict), "AI_RESPONSE", "Invalid provider result.")
                 measured = body.get("usage") or {}
                 if not measured:
                     usage["unreported_usage"] = True
@@ -354,7 +361,7 @@ async def cloud_chat(messages, json_mode=False):
                 attempt["ok"] = True
                 usage.update(provider=name, model=model)
                 return content, usage
-            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, RuleError):
+            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuleError):
                 usage["unreported_usage"] = True
                 attempt["error"] = "temporary_or_invalid_response"
                 delay = min(900, 30 * 2 ** min(state["failures"], 5))
@@ -557,6 +564,12 @@ async def respond(uid, token, message, language="en"):
                         if action not in ("clarify", "conversation", "search")
                         else None
                     )
+                    if action in ("add", "quantity", "swap") and intent.get("filters"):
+                        from .schemas import Search
+                        filters = Search.model_validate(merge_filters(state.get("filters", {}), intent["filters"])).model_dump(exclude_none=True)
+                        await tool("set_order_constraints", **{k: v for k, v in filters.items() if k in ("max_price", "max_eta", "diet", "allergens", "min_spice", "max_spice")})
+                        state["filters"] = filters
+                        cart = await tool("view_cart")
                     if action in ("clarify", "conversation"):
                         reply = intent.get("question", "Which dish would you like?")
                         if not isinstance(reply, str):

@@ -13,3 +13,9 @@ backups/
 *.pem
 .env.*
 !.env.example
+
+.vercel/
+.DS_Store
+._*
+*.bak
+Twiggy_Vercel_Fixes.py

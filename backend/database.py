@@ -54,7 +54,7 @@ def connection_settings():
 
 
 URL, CONNECT_ARGS = connection_settings()
-engine = create_engine(URL, pool_pre_ping=True, pool_recycle=300, connect_args=CONNECT_ARGS)
+engine = create_engine(URL, pool_pre_ping=True, pool_recycle=300, pool_size=2, max_overflow=1, pool_timeout=10, connect_args=CONNECT_ARGS)
 
 
 class Base(DeclarativeBase):
@@ -154,7 +154,7 @@ def lock(db, model, key):
     return db.scalar(select(model).where(model.id == key).with_for_update())
 
 
-def initialize(replace_catalogue=False):
+def initialize(replace_catalogue=False, read_only=False):
     inspector = inspect(engine)
     if inspector.has_table("users") and "conversation" not in {
         c["name"] for c in inspector.get_columns("users")
@@ -162,7 +162,10 @@ def initialize(replace_catalogue=False):
         raise RuntimeError(
             "This database belongs to the earlier development ZIP. Set MYSQL_DATABASE to a NEW database in backend/database.py, then rerun setup.py. Existing data is preserved."
         )
-    Base.metadata.create_all(engine)
+    if not read_only:
+        Base.metadata.create_all(engine)
+    elif not inspector.has_table("dishes"):
+        raise RuntimeError("TiDB is not initialized. Run the one-time database seed command in VERCEL_SETUP.md before deploying.")
     source = json.loads((ROOT / "data/catalogue.json").read_text())
     restaurants = [CatalogueRestaurant.model_validate(r) for r in source["restaurants"]]
     dishes = [CatalogueDish.model_validate(d) for d in source["dishes"]]
@@ -176,6 +179,8 @@ def initialize(replace_catalogue=False):
         existing_dishes = set(db.scalars(select(Dish.id)).all())
         if existing and not replace_catalogue and (existing != ids or existing_dishes != {d.id for d in dishes}):
             raise RuntimeError("The database contains a different catalogue. Run python3 setup.py --import-catalogue to back it up and import the supplied dataset. Accounts and orders are preserved; carts/previews are reset.")
+        if read_only and (existing != ids or existing_dishes != {d.id for d in dishes}):
+            raise RuntimeError("TiDB catalogue is missing or different. Seed the supplied catalogue before deployment; production startup never overwrites it.")
         if replace_catalogue:
             db.execute(delete(Confirmation))
             for cart in db.scalars(select(Cart).with_for_update()).all():

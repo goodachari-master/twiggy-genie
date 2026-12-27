@@ -397,69 +397,48 @@ export function Checkout({ preview, onClose, onConfirm, busy, onAddress, onRefre
 }
 export function VoiceInput({ onText, onError }) {
   const [phase, setPhase] = useState("idle");
-  const session = useRef(null), mounted = useRef(true);
-  React.useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      const job = session.current;
-      session.current = null;
-      if (job) {
-        clearTimeout(job.timer);
-        if (job.recorder) { job.recorder.onstop = null; if (job.recorder.state === "recording") job.recorder.stop(); }
-        job.media?.getTracks().forEach(t => t.stop());
-        job.release();
-      }
-    };
+  const session = useRef(null);
+  React.useEffect(() => () => {
+    const job = session.current;
+    session.current = null;
+    if (job) { clearTimeout(job.timer); job.recognition.abort(); job.release(); }
   }, []);
-  async function start() {
-    if (session.current) return;
+  function start() {
+    if (session.current) { session.current.recognition.stop(); return; }
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Recognition) { onError(Error("Voice input is unavailable in this browser. Try Chrome, or type your message.")); return; }
     const release = beginRecording();
     if (!release) return;
-    const job = {release};
+    const recognition = new Recognition();
+    const job = {recognition, release};
     session.current = job;
-    setPhase("Starting microphone");
-    const cleanup = () => {
-      clearTimeout(job.timer);
-      job.media?.getTracks().forEach(t => t.stop());
-      release();
+    recognition.lang = getLanguage() === "hi" ? "hi-IN" : "en-IN";
+    recognition.continuous = false;
+    recognition.interimResults = false;
+    const finish = () => {
+      clearTimeout(job.timer); release();
+      if (session.current === job) { session.current = null; setPhase("idle"); }
     };
+    recognition.onresult = event => {
+      if (session.current !== job) return;
+      const text = Array.from(event.results).filter(result => result.isFinal).map(result => result[0].transcript).join(" ").trim();
+      if (text) onText(text);
+    };
+    recognition.onerror = event => {
+      if (session.current !== job) return;
+      if (event.error !== "aborted") onError(Error(event.error === "not-allowed" ? "Allow microphone access in browser settings, or type instead." : "Voice input failed. Check your connection and microphone, or type instead."));
+      finish();
+    };
+    recognition.onend = finish;
     try {
-      if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder)
-        throw Error("Recording needs localhost or HTTPS and a supported browser. You can always type your message.");
-      job.media = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}});
-      if (!mounted.current || session.current !== job) { cleanup(); return; }
-      const mime = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus"].find(t => MediaRecorder.isTypeSupported(t));
-      const rec = job.recorder = new MediaRecorder(job.media, mime ? {mimeType: mime} : undefined);
-      const chunks = [];
-      rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
-      rec.onerror = () => { job.failed = true; if (mounted.current) onError(Error("Recording failed. Check microphone permission and try again.")); cleanup(); session.current = null; if (mounted.current) setPhase("idle"); };
-      rec.onstop = async () => {
-        cleanup();
-        if (!mounted.current || job.failed || session.current !== job) return;
-        setPhase("Transcribing");
-        try {
-          const body = new FormData();
-          body.append("audio", new Blob(chunks, {type: rec.mimeType}), rec.mimeType.includes("mp4") ? "voice.m4a" : "voice.webm");
-          const result = await api("voice/transcribe?language=" + getLanguage(), body);
-          if (mounted.current && session.current === job) onText(result.text);
-        } catch (e) { if (mounted.current) onError(e); }
-        finally { if (session.current === job) session.current = null; if (mounted.current) setPhase("idle"); }
-      };
-      rec.start();
-      setPhase("Recording");
-      job.timer = setTimeout(() => { if (rec.state === "recording") rec.stop(); }, 45000);
-    } catch (e) {
-      cleanup();
-      if (session.current === job) session.current = null;
-      if (mounted.current) { setPhase("idle"); onError(Error(e.name === "NotAllowedError" ? "Microphone permission was denied. Allow it in your browser settings or type instead." : e.message)); }
-    }
+      recognition.start(); setPhase("Recording");
+      job.timer = setTimeout(() => recognition.stop(), 45000);
+    } catch (error) { finish(); onError(error); }
   }
   return <span className="voice-control">
     <button type="button" className={"icon " + (phase === "Recording" ? "recording" : "")}
-      disabled={phase !== "idle" && phase !== "Recording"}
-      aria-label={tr(phase === "Recording" ? "Stop recording" : "Record voice locally")}
-      onClick={() => phase === "Recording" ? session.current?.recorder.stop() : start()}>
+      title="Browser speech may use your browser provider’s online service. Review the transcript before sending."
+      aria-label={tr(phase === "Recording" ? "Stop recording" : "Record voice")} onClick={start}>
       {phase === "Recording" ? <Square size={17}/> : <Mic size={18}/>}
     </button>
     {phase !== "idle" && <small role="status">{tr(phase)}</small>}
