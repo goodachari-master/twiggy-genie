@@ -1,25 +1,33 @@
 # Architecture
 
-Browser React UI → same-origin FastAPI → authenticated MCP ClientSession → official FastMCP Streamable HTTP → commerce/order functions → SQLAlchemy/MySQL.
+React UI → same-origin FastAPI → authenticated official MCP ClientSession → FastMCP Streamable HTTP tools → commerce/order services → SQLAlchemy/PyMySQL → TiDB Cloud Starter over verified TLS.
 
-Genie adds a local Ollama intent parser before the same MCP client. It receives only dietary/city/budget preferences, bounded history and clean dish candidates, not raw restaurant descriptions, passwords or delivery address. Untrusted model output is parsed as data, never executed. Only the explicit confirmation workflow can call placement. Local Whisper handles recording; installed macOS `say` or Linux `espeak` produces WAV speech. There is no Groq request path.
+Genie interprets open-ended text through Groq, falling back to Cloudflare Workers AI on quota, service or response failures. Cloudflare Tunnel is unrelated and unnecessary for inference. No local language-model runtime is present. Optional server-side Whisper is speech recognition, not a chat fallback. Installed system voices generate speech output.
 
-## State and safety
+## Model routing and efficiency
 
-A bearer token is stored as a SHA-256 digest in MySQL. Passwords use Argon2. All commerce lookups use the authenticated identity, never a user ID supplied in tool arguments. Group invites are random and expire; only line owners edit their items and only the host checks out. Shared items must satisfy every member's restrictions.
+Only exact commands bypass the model. Commands containing additional restrictions remain model-parsed. Confirmation handling is separate from interpretation and calls tools only after a valid preview. All provider outputs must be valid JSON with an allowed action and validated filter/quantity fields. No provider reasoning content is returned or stored.
 
-A cart has absolute quantities, version and explicit constraints. Mutations run in transactions with row locks and optional expected-version checks. Diet/allergen checks, open status, restaurant/city consistency, budget including fees, spice and ETA are enforced by commerce code. Constraints merge conservatively; only the explicit reset tool can release conversational restrictions. Profile restrictions remain separate. Milder swaps change only spice preferences and validate the entire replacement atomically.
+A concise stable system prompt plus compact state replaces full menu/history uploads. At most six dish references and four bounded history messages are sent, with profile/active restrictions preserved. Saved address, email and password fields and restaurant descriptions are excluded. User text/history can of course contain personal text the user supplied. Max completion tokens default to 512; GPT-OSS reasoning effort is low. Tool-result replies do not need another inference request.
 
-Preview stores a five-minute confirmation bound to user, cart version and immutable quote. Placement checks it again under locks, recomputes the quote, checks high-value acknowledgement, creates one order and clears the cart atomically. The confirmation stores the created order ID, so retries return that order. Questions do not clear previews; successful cart changes invalidate them. Profile updates retain items but invalidate materially affected previews. Invalid items remain removable; neither the model nor UI can force checkout.
+Per-provider shared locks prevent a concurrent-user retry storm. A Groq quota rejection records Retry-After and the relevant exhausted token/request reset duration. Requests during that cooldown go directly to Workers AI. The next AI-requiring request after cooldown acts as the recovery probe; success restores Groq priority. There is no polling task. Timeout/invalid response retries use backoff; authentication/model-access failures use a longer cooldown. Cloudflare daily-allocation error 3036 waits until the next UTC daily window; other limits use available headers/backoff. At most one attempt per provider is made per turn. If both fail, typed error plus manual browsing is available; ordering is never fabricated.
 
-Orders progress PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED through a timestamp-driven simulator. Restart catches up elapsed transitions. Cancelling is limited to the early states. SSE pushes cart/order snapshots; chat sends status, tool trace and finalized reply fragments. It is not native token streaming from Ollama.
+Cooldowns are process-local and reset on restart. One worker is required. Provider configuration/status reads do not call an inference API. UI shows the responding engine, and API usage reports both attempts and measured tokens. Unknown billing remains null; rules/workflow-only turns report zero inference cost. There is no shared response cache containing user data.
 
-## Audio and UI
+## Database and commerce
 
-A module-level audio controller owns at most one fetch/playback job and one microphone owner. Each job has an AbortController and identity. A late response is ignored if ownership changed; switching message or starting recording aborts the job, pauses media and releases its object URL. Unmount stops recording tracks/timers. Browsers cannot pause unrelated operating-system applications. Transcript review is deliberate: recording never automatically submits an order.
+TiDB has separate TIDB_* credentials and a dedicated database. TLS enforces CA-chain and hostname verification; the MySQL-compatible session starts in pessimistic transaction mode. The native MySQL configuration is retained only for explicit legacy/disposable test mode. Existing local data is not silently copied; a new TiDB database starts fresh.
 
-Guest reads are a separate public catalogue route with a fixed disclosed default profile and no cart identity. Authenticated discovery still uses MCP and the user's saved restrictions. Images are illustrations, not restaurant photographs. Without coordinates, ETA explicitly uses the city centre.
+Passwords use Argon2; bearer tokens are stored as digests. Authentication supplies identity for every cart/order tool, not caller-provided user IDs. Cart mutations use row locks and expected versions. Profile edits preserve cart items while invalidating affected previews. Diet/allergen safety, restaurant availability, city, fee-inclusive budget, spice and ETA are enforced in code. Explicit preference reset never relaxes profile restrictions. Milder swaps and restaurant replacement are atomic.
 
-## Operational limits
+Preview saves a five-minute confirmation bound to the user, cart/version and immutable quote. Placement revalidates all of them and the high-value acknowledgement, creates an order and clears the cart in one transaction. The stored order ID makes retries idempotent. Confirmation IDs stay in code because the model cannot reliably enforce authorization or freshness. Questions retain previews; mutations invalidate them.
 
-One application worker owns per-user asynchronous chat locks and simulator. MySQL transactions protect cross-request cart/confirmation operations. Ollama inference capacity depends on host memory; simultaneous requests can queue or time out, with a clear error and saved cart. The sample evals test a deterministic workflow; live model understanding is a separate measurement. First-time model/dependency downloads require internet. This is a food-order simulation without payments or actual restaurant operations.
+Group invite membership is explicit. Only line owners edit items, shared dishes satisfy every member, and only the host checks out. The simulator advances orders by elapsed timestamps. SSE pushes cart/order snapshots and streams finalized chat response fragments; this is not native model token streaming. No actual payments/delivery operations occur.
+
+## Audio, UI and operational boundaries
+
+One controller owns playback and pending speech requests. Switching messages or starting microphone recording cancels old playback/fetch work; late responses cannot restart it. Navigation releases tracks, timers and object URLs. Microphone permission remains in the browser; unrelated system audio cannot be muted by the site. Transcripts are editable before submission.
+
+The app supports guest read-only menus, explicit cart-switch confirmation, responsive layout, group subtotals, Hindi/English common UI, back navigation, clear chat and expiry-aware checkout. Allergen unknowns are not safe; kitchen cross-contact is not verified. ETAs based on city centres are labelled estimates.
+
+External AI/database connections do not host the application. A continuously running host and public HTTPS endpoint are needed for remote users/MCP clients. Free service quotas are finite. Optional Docker runs the app only. Live TiDB, live provider model quality, physical microphone and Docker execution are separate from the mock-adapter and real-MySQL regression checks performed in the build environment.

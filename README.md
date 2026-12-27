@@ -1,53 +1,88 @@
-# Twiggy + Genie — local edition
+# Twiggy + Genie — TiDB, Groq and Workers AI
 
-React + FastAPI + authenticated Streamable HTTP MCP + MySQL + Ollama. Native startup uses the MySQL and Ollama installed on your machine. The project has 29 maintained files; dependencies, builds, runtime backups and local secrets are not source files. No `runc.py` or required cloud API.
+React + FastAPI + authenticated Streamable HTTP MCP. Database: **TiDB Cloud Starter** through the MySQL/PyMySQL driver with verified TLS. AI: **Groq first, Cloudflare Workers AI fallback**. No Ollama, local Llama model, Cloudflare Tunnel or GPU is required for chat. The app server itself still needs to run on your Mac or a host. Connecting external database/AI services does not deploy the website automatically.
 
-## Start on your Mac
+The project remains 29 maintained source files. Runtime backups, virtual environments, dependencies and compiled assets are excluded. Start with `python3 setup.py`; no `runc.py`.
 
-Stop the old server with Ctrl+C. Keep your existing private `.env` and MySQL credentials. Set these AI entries in `.env` (the focused updater does this automatically, preserving an existing Ollama URL/model):
+## Apply the focused update
 
-```dotenv
-AGENT_MODE=ollama
-OLLAMA_URL=http://127.0.0.1:11434
-OLLAMA_MODEL=qwen3.5:4b
-WHISPER_MODEL=small
+Stop the app with Ctrl+C. From the existing project folder run the downloaded `Twiggy_Cloud_Fixes.py`. It backs up changed source and private `.env` under `runtime/twiggy-updates/`. It does not connect to or modify any database. Your old MySQL configuration remains in `.env`/backup, but TiDB mode uses **only `TIDB_*`**; an old `TWIGGY_DATABASE_URL` is ignored in TiDB mode.
+
+The updater prints its backup path. To undo source/config changes, run the same updater with `--restore BACKUP_FOLDER` before restarting. Do not run the older Local Fixes updater afterwards: that would restore the previous local-AI architecture.
+
+## 1. TiDB connection
+
+In the TiDB Cloud console, open your Starter instance → Connect → select Python/PyMySQL, and copy its host, port, full username and password into private `.env`. Do not put credentials in frontend code or send them in chat.
+
+Create your app database once in TiDB SQL Editor (or use an existing dedicated database):
+
+```sql
+CREATE DATABASE IF NOT EXISTS twiggy_genie;
 ```
 
-Database settings are `MYSQL_HOST=127.0.0.1`, `MYSQL_PORT=3306`, `MYSQL_USER`, `MYSQL_PASSWORD`, and `MYSQL_DATABASE`. The host is not the username. Keep your actual database name; changing it creates a separate empty database. A pre-existing `TWIGGY_DATABASE_URL` takes precedence. Never commit `.env` or put passwords in chat.
+Fill in `.env`:
 
-From the project folder:
+```dotenv
+DATABASE_PROVIDER=tidb
+TIDB_HOST=your-host-from-tidb-connect
+TIDB_PORT=4000
+TIDB_USER=your-full-tidb-username
+TIDB_PASSWORD="your-private-password"
+TIDB_DATABASE=twiggy_genie
+```
+
+Use the exact port from your connection dialog. The driver verifies both the certificate chain and hostname, using certifi's CA bundle. `TIDB_CA_CERT` can specify a custom CA file if needed; disabling verification is not offered. Connections initialize pessimistic transaction mode for cart/order row locks. Setup checks `SELECT 1`; application startup creates the schema and seeds the supplied 120 restaurants and 3,000 dishes when empty.
+
+**Existing local accounts/orders are not automatically migrated.** The local MySQL database is left intact. An empty TiDB database starts fresh; register again there. Do not assume changing the connection setting transfers data. TiDB mode never tries to install/start local MySQL or create a database on the wrong server.
+
+## 2. Cloud AI credentials
+
+Get a Groq API key from Groq Console. In Cloudflare Dashboard → Workers AI → Use REST API, create the Workers AI API token and copy the Account ID. Use the Workers AI token template (Read/Edit permissions); a Tunnel token is not an AI token.
+
+```dotenv
+AGENT_MODE=cloud
+GROQ_API_KEY=your-private-groq-key
+GROQ_MODEL=openai/gpt-oss-20b
+CLOUDFLARE_ACCOUNT_ID=your-32-character-account-id
+CLOUDFLARE_API_TOKEN=your-private-workers-ai-token
+CLOUDFLARE_MODEL=@cf/google/gemma-4-26b-a4b-it
+AI_MAX_OUTPUT_TOKENS=512
+AI_REQUESTS_PER_MINUTE=12
+```
+
+Models are configurable because catalogs/access can change. Defaults were checked against official documentation for this update. Cloudflare's older `llama-3.1-8b-instruct` page now redirects to an unavailable-model page; it is not the default. Available models, free allocations and billing depend on your account. **Fallback does not create unlimited free tokens.** Check both dashboards before enabling paid usage.
+
+## 3. Start
 
 ```sh
 python3 setup.py
 ```
 
-Setup creates/reuses a Python 3.11–3.13 virtual environment, installs dependencies when requirements change, checks the existing MySQL account, creates a missing database if that account has permission, builds the frontend, starts installed Ollama, downloads the selected model if missing, and prepares local Whisper speech recognition. It does not reset MySQL passwords or delete data. First-time dependency/model downloads need internet; inference and transcription run locally afterwards. Node.js 22+ is needed to build the UI.
+Setup creates/reuses a Python 3.11–3.13 venv, installs dependencies, checks TiDB, builds the frontend with Node.js 22+, and starts the app. Open **http://127.0.0.1:8000**. Sign in/register on the selected database, set your address/diet/allergens/budget, and ask Genie for food. Startup reports credentials as configured, not as live-verified; the first actual model request verifies provider access without spending tokens on repeated health probes.
 
-Open **http://127.0.0.1:8000**. Sign up or log in; set your address, diet, allergies and budget. The app is a delivery simulation; no money is collected. `python3 setup.py --check --no-models` checks database/build without downloading models or starting the server. Do not launch multiple app workers: chat locks and the simulator use one process.
+`python3 setup.py --check` checks DB/build without serving. Optional speech recognition still uses server-side Whisper, separate from chat AI. Existing cached Whisper/system voices continue to work. `python3 setup.py --voice` prepares the small speech model if voice is wanted; ordinary startup does **not** download any model. macOS `say`/Linux `espeak` provides speech output. Recording works on localhost/HTTPS; physical device voice support must be tested locally. No local language model is called as an AI fallback.
 
-MySQL error 1045 means wrong account/password or permissions. Error 1049 means the configured database does not exist; setup can create it only if your account has permission. No automatic reinstall is attempted. On macOS setup can start an already-installed Homebrew/native MySQL service. Ollama errors distinguish unreachable service, missing model, request failure, timeout and unreadable output. The model request deliberately omits `format`/`response_format`, because some installed models reject structured output.
+## Failover and token reduction
 
-## What changed in the focused update
+1. Exact greetings, cart views, selections, quantity commands, confirmations and supported preview questions run in code with **zero LLM tokens**. Extra wording such as “make it two and no peanuts” goes through the model, so new constraints are not silently dropped.
+2. Other messages make one compact intent-parsing call: concise stable system prompt, current diet/allergens/budget, active filters, at most six small dish references, and at most four recent messages of 384 characters each. Full menus/descriptions and saved address/password/email fields are excluded. Current user text and stored restrictions are not silently truncated.
+3. The response budget defaults to 512 tokens. Groq GPT-OSS uses low reasoning effort. Only final answer content is read; reasoning fields are neither surfaced nor stored. Ordinary commerce responses are constructed from tool results without a second model call.
+4. Groq 429 errors use `Retry-After` and relevant exhausted-resource reset headers. During cooldown, requests go directly to Workers AI. After the cooldown, the next AI-requiring user request tries Groq again. One shared provider lock prevents simultaneous users from triggering a retry storm.
+5. Timeouts/server failures use bounded backoff. Invalid credentials/model access use a longer cooldown; correcting configuration and restarting clears it. If both providers are unavailable, the app explains the problem and keeps the cart. Manual ordering and exact workflow commands remain usable. It does not guess a successful order.
+6. At most one request per provider per user turn; no infinite retries or background inference pings. A successful response that reports zero remaining quota also starts cooldown. Provider status is cached local state and does not consume model tokens. Cooldowns reset on process restart; a restart can cause one new probe.
+7. Usage includes provider attempts and reported token counts. Missing usage is marked unknown. Cloud cost is `null`, not falsely `$0`; actual billing is in provider dashboards. Workflow-only turns report zero model cost. No arbitrary user-response cache is used, avoiding stale cart/allergy answers and cross-user cache leakage.
 
-- One speech controller for all chat messages: same-message click stops, another message replaces playback, late responses cannot restart old speech, and recording takes priority. Microphone streams, timers and object URLs are released on navigation/unmount. Permission, recording and transcription states are visible. Transcript stays editable before sending.
-- Browsers can stop Twiggy's audio but cannot mute unrelated applications or take system-wide audio control. Microphone/location permission remains a browser choice. Mobile recording needs HTTPS or a locally trusted secure context; a plain HTTP LAN IP generally cannot record.
-- Diet/allergen restrictions persist across conversation turns. Budget/ETA caps cannot silently increase. Reset order preferences requires an explicit UI confirmation and never changes profile restrictions. Unclear selections ask a question rather than choosing the first item; selected names/option numbers are checked in code.
-- Read-only chat questions keep an existing preview. Cart mutations invalidate it. `place_order` revalidates version, expiry, address, fees and constraints. Above ₹2,000 requires a separate acknowledgement. Both placement and acknowledgement retries use the same confirmation safely.
-- Profile changes retain cart items. Material changes invalidate checkout and show any validation problem. Unsafe items remain removable; checkout refuses them. Name-only edits do not change the cart version. Full historical orders remain unchanged.
-- Guest restaurant/menu browsing, restaurant-first discovery, explicit keep-cart/start-new-cart choice, atomic milder replacement, back navigation, persistent diet/allergy/budget badges, fee breakdown and remaining budget, group member subtotals and ownership, visible local service status, optional location button, larger touch targets and reduced-motion support. Checkout also offers Edit cart, Change address and a refresh action when its preview expires.
-- English/Hindi interface and common workflow replies; local TTS uses installed system voices. Technical/validation errors can still be English. Long free-form model answers depend on the installed model. No guarantee of perfect translation or intent recognition is claimed.
+## Preserved safeguards and UI
 
-## Dataset
+Diet/allergen validation, explicit extra constraints, one restaurant per cart, fee-inclusive budgets, closed-restaurant rules and per-user/group ownership remain in backend code. Profile edits retain cart lines and invalidate affected previews. Unclear selections ask a question. Checkout requires a five-minute confirmation bound to the user and current quote/version; orders above ₹2,000 need separate acknowledgement. Placement and high-value acknowledgement are safely retried with the same confirmation ID.
 
-Uses the supplied 120 restaurants / 3,000 dishes in Bengaluru, Chennai, Delhi, Hyderabad, Mumbai and Pune, preserving original Rxxx/Dxxxx IDs. JSON/CSV inputs were checked field-for-field in the prior integration. Source dishes provide veg, egg, nonveg and Jain-friendly flags, not a reliable vegan label; vegan is not offered. Unknown allergen information is not treated as safe. Kitchen cross-contact is not independently verified.
+Guest restaurant/menu browsing, back navigation, clear chat, English/Hindi interface, live cart/order SSE, group subtotals, mobile layout, Twiggy favicon, explicit restaurant-switch confirmation and exclusive voice playback remain. Some technical errors are English. Optional microphone/system audio cannot be validated through provider API mocks; a browser cannot mute unrelated apps.
 
-Source prices are rupees; API output amounts are integer paise. A separately disclosed demo delivery fee of ₹20 is added per restaurant order; there are no invented taxes. ETA is prep time plus three minutes per distance kilometre, rounded up. Without coordinates, the city centre is used and labelled. All ETAs are estimates. Supplied `is_open` controls availability; `open_hours` is displayed metadata, not a live clock-based service.
+Dataset IDs and supplied intents are unchanged. Vegan is not offered because the supplied fields do not reliably identify it. Delivery fee is a disclosed ₹20 app fee per restaurant order; amounts use integer paise. ETA = dish prep + distance travel estimate; absent coordinates use a labelled city-centre estimate. Source `is_open` controls demo restaurant availability. Unknown allergen data is not considered safe; kitchen cross-contact is not independently verified. Orders/delivery are simulations, with no real payments.
 
-Descriptions are untrusted display data and are excluded from model suggestions/context. Server-side commerce checks are authoritative. Existing original IDs are required for this update: the updater checks the catalogue before changing files and does not overwrite it. Do not replace the supplied dataset with generated fixtures. Database seeding never silently replaces a different catalogue.
+## MCP and evaluation
 
-## MCP and test token
-
-Endpoint: `http://127.0.0.1:8000/mcp`, Streamable HTTP, bearer token per user. Enable local automated evaluation with `ENABLE_EVAL_TOKEN=1` in private `.env`, restart, then:
+MCP endpoint: `http://127.0.0.1:8000/mcp`, Streamable HTTP, per-user bearer authentication. Enable `ENABLE_EVAL_TOKEN=1` only for trusted evaluation, restart and obtain a fresh user token:
 
 ```sh
 curl -X POST http://127.0.0.1:8000/api/eval/token \
@@ -55,27 +90,21 @@ curl -X POST http://127.0.0.1:8000/api/eval/token \
   -d '{"diet":"veg","allergens":["peanuts"],"city":"Bengaluru","budget":500}'
 ```
 
-Returns `{"token":"..."}` for a fresh account. Use it as `Authorization: Bearer TOKEN` in MCP Inspector's Streamable HTTP transport. Use `set_delivery_address` before checkout, or edit Profile in the UI. Disable the eval endpoint before exposing the application beyond trusted local testing. Regular signup/login also returns a bearer token. Each cart/order is scoped to its authenticated user; a group is an explicit invite-based exception with item ownership and host-only checkout.
+Use the returned token as `Authorization: Bearer TOKEN` in MCP Inspector. Set an address with `set_delivery_address` before checkout. Required tools are search_restaurants, get_menu, add_to_cart, view_cart, preview_order, place_order, track_order, cancel_order; extra tools support address, constraints, acknowledgements and atomic cart changes. Both Genie and browser commerce invoke the same official MCP client.
 
-Required tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`. Additional tools handle address, constraints, high-value acknowledgement, atomic restaurant replacement and milder swaps. The browser's commerce API and Genie both invoke the same real MCP client; they do not use a second ordering implementation. The official SDK exposes typed input schemas and a common typed result envelope.
-
-## Verification
-
-Use a disposable database; tests create accounts and orders. Enable the eval endpoint and run the app first:
+Use a **disposable database** for tests. With the app running and eval token enabled:
 
 ```sh
 .venv/bin/python -m pytest tests -q
 .venv/bin/python evals/run.py
 ```
 
-Set `AGENT_MODE=rules` for repeatable deterministic workflow tests, or `AGENT_MODE=ollama` for actual local model quality measurement. Set `RUN_BROWSER_TESTS=1` after installing Playwright/Chromium to include browser integration. `RUN_VOICE_TESTS=1` opts into real local TTS→Whisper tests; it requires installed voices/model. Audio exclusivity is additionally tested with simulated media/fetch races using Node.
+`AGENT_MODE=rules` is the deterministic test mode; it is not the cloud model. For real model evaluation use `AGENT_MODE=cloud`, configure both keys, and allow quota pacing with `evals/run.py --delay 10`. To measure reasoning quality rather than failover, inspect provider attempts and engine fields in the output. Cloud errors count as failures; unknown cost is not converted to zero. `RUN_BROWSER_TESTS=1` opts into Playwright tests; `RUN_VOICE_TESTS=1` opts into real speech round trips.
 
-Build-environment verification: **53 tests passed, 2 optional live voice tests skipped**. Real MySQL 8.4 and real HTTP MCP were used. Chromium desktop/mobile checks passed, including signup, restaurant/menu selection, checkout, chat navigation/clear, group navigation, session recovery and no horizontal overflow. Audio ownership/race tests use mocked media, and Ollama adapter tests use mocked responses; these are not claims of a live Mac microphone/model test.
+Validation: **65 tests passed, 2 optional live speech tests skipped**. Chromium desktop/mobile checkout and navigation passed against real MySQL and official HTTP MCP. The unchanged supplied intents passed **40/40 in rules mode**, with **0 constraint violations**, **4.025 average tool calls**, **324.75 ms average latency**, **642 ms p95** and **0 provider calls**. Rules-mode numbers do not measure live model accuracy or real cloud cost. Failover tests simulate quota exhaustion, concurrent requests, cooldown, recovery, timeout, malformed output and credential errors. No live TiDB instance or provider account was available, so TLS/adapter/failover checks use mocks and commerce/browser tests use real disposable MySQL. This distinction must remain in submissions and demonstrations.
 
-The unchanged 40 supplied intents in **rules mode**: **40/40 passed**, **0 constraint violations**, **4.025 average tool calls**, **298.5 ms average latency**, **494 ms p95**, **$0 provider API cost**. Initially intent 5 failed: ten office portions with a ₹400 profile budget received a vague no-match reply. The bulk-order reply now explains the total budget, asks whether to reduce quantity or explicitly revise preferences, and states that any eventual order above ₹2,000 needs separate confirmation. The budget is never silently raised, and no unavailable item is substituted automatically. The fixture was not altered. This passes the supplied pattern-based rubric; it is not evidence of live Ollama understanding or a guarantee of hidden-test scores. Hardware/electricity are excluded from cost.
+## Optional container and deployment
 
-## Optional local Docker
+`docker compose up --build -d` runs only the app, using the same private `.env` for TiDB and cloud AI. There is no Ollama or MySQL container. Requires Compose 2.23.1+ for the inline Dockerfile. Optional compose mode is not live-tested here. The default published port is localhost; public HTTPS hosting is a separate task. A remote evaluator cannot reach your localhost MCP endpoint. Keep one API worker: provider cooldowns and chat locks are process-local. Multiple users have isolated accounts/carts within that worker.
 
-Native startup is recommended on Apple Silicon so Ollama uses the host GPU. The optional `compose.yaml` runs app + a separate MySQL volume and calls host Ollama through `host.docker.internal`. Add `DOCKER_MYSQL_PASSWORD` and `DOCKER_MYSQL_ROOT_PASSWORD` (separate strong values) to `.env`, start Ollama, then `docker compose up --build -d`. Compose 2.23.1+ is needed for inline Dockerfile support. Your host Ollama must be reachable from containers; do not expose it to an untrusted network. The compose stack publishes the web app only on localhost. Its database is separate from native MySQL. Container speech downloads/cache are also separate. Multiple accounts share the service with per-user isolation; Docker does not create a separate server per user.
-
-This optional Docker configuration has not been executed in the build environment. Live physical microphones, your Mac's system voices and your installed Ollama model still require a local smoke test. A public GitHub repository and publicly reachable HTTPS MCP deployment remain separate submission requirements; a localhost endpoint cannot be reached by remote evaluators.
+Official references: [TiDB PyMySQL](https://docs.pingcap.com/tidbcloud/dev-guide-sample-application-python-pymysql/), [Groq rate limits](https://console.groq.com/docs/rate-limits), [Groq models](https://console.groq.com/docs/models), [Workers AI REST setup](https://developers.cloudflare.com/workers-ai/get-started/rest-api/), [Workers AI model](https://developers.cloudflare.com/workers-ai/models/gemma-4-26b-a4b-it/), [Workers AI errors](https://developers.cloudflare.com/workers-ai/platform/errors/).

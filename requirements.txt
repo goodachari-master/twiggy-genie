@@ -11,3 +11,4 @@ python-multipart==0.0.22
 cryptography>=46,<47
 faster-whisper==1.2.1
 av==16.1.0
+certifi>=2024.8.30

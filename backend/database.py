@@ -21,27 +21,40 @@ from .schemas import CatalogueDish, CatalogueRestaurant
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
-# Secrets belong in the VM's private .env, never in the public repository.
+# Credentials remain server-side. TiDB settings are separate from native MySQL.
+DATABASE_PROVIDER = os.getenv("DATABASE_PROVIDER", "mysql").lower()
 MYSQL_HOST = os.getenv("MYSQL_HOST", "127.0.0.1")
 MYSQL_PORT = int(os.getenv("MYSQL_PORT", "3306"))
 MYSQL_USER = os.getenv("MYSQL_USER", "twiggy")
 MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")
 MYSQL_DATABASE = os.getenv("MYSQL_DATABASE", "twiggy_genie")
-URL = os.getenv("TWIGGY_DATABASE_URL") or ConnectionURL.create(
-    "mysql+pymysql",
-    username=MYSQL_USER,
-    password=MYSQL_PASSWORD,
-    host=MYSQL_HOST,
-    port=MYSQL_PORT,
-    database=MYSQL_DATABASE,
-).render_as_string(hide_password=False)
-engine = create_engine(
-    URL,
-    pool_pre_ping=True,
-    connect_args={"check_same_thread": False}
-    if URL.startswith("sqlite")
-    else {"connect_timeout": 5},
-)
+
+
+def connection_settings():
+    if DATABASE_PROVIDER == "tidb":
+        import ssl, certifi
+        required = ("TIDB_HOST", "TIDB_USER", "TIDB_PASSWORD", "TIDB_DATABASE")
+        missing = [key for key in required if not os.getenv(key)]
+        if missing:
+            raise RuntimeError("Set these values in private .env: " + ", ".join(missing))
+        context = ssl.create_default_context(cafile=os.getenv("TIDB_CA_CERT") or certifi.where())
+        context.check_hostname = True
+        context.verify_mode = ssl.CERT_REQUIRED
+        url = ConnectionURL.create("mysql+pymysql", username=os.environ["TIDB_USER"],
+                                   password=os.environ["TIDB_PASSWORD"], host=os.environ["TIDB_HOST"],
+                                   port=int(os.getenv("TIDB_PORT", "4000")), database=os.environ["TIDB_DATABASE"])
+        return url.render_as_string(hide_password=False), {"connect_timeout": 10, "read_timeout": 30, "write_timeout": 30, "ssl": context,
+                   "init_command": "SET SESSION tidb_txn_mode='pessimistic'"}
+    if DATABASE_PROVIDER != "mysql":
+        raise RuntimeError("DATABASE_PROVIDER must be tidb or mysql.")
+    url = os.getenv("TWIGGY_DATABASE_URL") or ConnectionURL.create(
+        "mysql+pymysql", username=MYSQL_USER, password=MYSQL_PASSWORD,
+        host=MYSQL_HOST, port=MYSQL_PORT, database=MYSQL_DATABASE).render_as_string(hide_password=False)
+    return url, {"check_same_thread": False} if url.startswith("sqlite") else {"connect_timeout": 5}
+
+
+URL, CONNECT_ARGS = connection_settings()
+engine = create_engine(URL, pool_pre_ping=True, pool_recycle=300, connect_args=CONNECT_ARGS)
 
 
 class Base(DeclarativeBase):

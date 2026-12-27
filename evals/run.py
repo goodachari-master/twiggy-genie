@@ -105,7 +105,9 @@ def main():
                    'constraint_violations': sorted(set(violations)),
                    'tool_calls': sum(t['tool_calls'] for t in turns),
                    'tokens': sum(t.get('tokens', 0) for t in turns),
-                   'estimated_cost_usd': sum(t.get('estimated_cost_usd') or 0 for t in turns),
+                   'estimated_cost_usd': None if any(t.get('estimated_cost_usd') is None for t in turns) else sum(t['estimated_cost_usd'] for t in turns),
+                   'provider_attempts': sum(len((t.get('usage') or {}).get('attempts', [])) for t in turns),
+                   'unreported_usage': any((t.get('usage') or {}).get('unreported_usage', False) for t in turns),
                    'engines': [t['engine'] for t in turns],
                    'latency_ms': round((time.perf_counter() - started) * 1000),
                    'last_reply': turns[-1]['reply'] if turns else None}
@@ -120,9 +122,11 @@ def main():
                'average_latency_ms': statistics.mean(latencies),
                'p95_latency_ms': latencies[min(len(latencies)-1, int(len(latencies)*.95))],
                'tokens': sum(r['tokens'] for r in results),
-               'estimated_cost_usd': sum(r['estimated_cost_usd'] for r in results),
+               'estimated_cost_usd': None if any(r['estimated_cost_usd'] is None for r in results) else sum(r['estimated_cost_usd'] for r in results),
+               'provider_attempts': sum(r['provider_attempts'] for r in results),
+               'unreported_usage': any(r['unreported_usage'] for r in results),
                'engines': sorted({e for r in results for e in r['engines']}),
-               'cost_note': 'Local inference has no provider API charge. Hardware and electricity excluded. Rules mode does not test model quality. Latency includes optional pacing. Pattern-based rubric checks do not replace human review.'}
+               'cost_note': 'Cloud cost is unknown without plan billing data; null is not zero. Rules/workflow-only turns make no AI call. Rules mode does not test model quality. Latency includes optional pacing. Pattern-based rubric checks do not replace human review.'}
     Path(args.output).write_text(json.dumps({'summary': summary, 'results': results}, indent=2, ensure_ascii=False))
     print(json.dumps(summary, indent=2))
     raise SystemExit(0 if summary['passed'] == len(results) else 1)

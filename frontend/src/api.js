@@ -443,3 +443,9 @@ Object.assign(hindi, {
  "Confirm amount & place order": "राशि की पुष्टि करके ऑर्डर करें", "Edit cart": "कार्ट बदलें",
  "Change address": "पता बदलें", "Preview expired — refresh": "विवरण पुराना है — नया देखें",
 });
+
+Object.assign(hindi, {
+ "Cloud AI": "क्लाउड AI", "Groq AI": "Groq AI", "Cloudflare Workers AI": "Cloudflare Workers AI",
+ "Cloud AI unavailable": "क्लाउड AI उपलब्ध नहीं",
+ "Chat uses Groq or Cloudflare Workers AI. Review your voice transcript before sending.": "चैट Groq या Cloudflare Workers AI इस्तेमाल करता है। भेजने से पहले रिकॉर्डिंग का लिखा संदेश जाँचें।",
+});

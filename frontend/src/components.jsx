@@ -499,7 +499,7 @@ export function ChatPanel({
           <h2>{tr("Meet Genie")}</h2>
           <p>{tr("Your thoughtful food companion")}</p>
         </div>
-        <span className="local-dot">{tr("Local")}</span>
+        <span className="local-dot">{tr("Cloud AI")}</span>
         <button type="button" className="secondary" onClick={() => { stopSpeech(); onClear(); }}>
           {tr("Clear chat")}
         </button>
@@ -575,10 +575,8 @@ export function ChatPanel({
             )}
             {m.engine && (
               <small className="engine">
-                {tr(m.engine === "ollama" ? "Local AI" : "Ordering workflow")} ·{" "}
-                {String(m.engine).includes("fallback")
-                  ? tr("Ollama unavailable")
-                  : ""}
+                {tr(m.engine === "groq" ? "Groq AI" : m.engine === "cloudflare" ? "Cloudflare Workers AI" : "Ordering workflow")} ·{" "}
+                {m.usage?.attempts?.length ? (m.usage.unreported_usage ? "usage partly unreported" : `${m.tokens || 0} tokens`) : (getLanguage() === "hi" ? "कोई मॉडल कॉल नहीं" : "no model call")}
               </small>
             )}
           </div>
@@ -613,7 +611,7 @@ export function ChatPanel({
         </button>
       </form>
       <p className="chat-footnote">
-        {tr("Voice stays local. Review the transcript before sending.")}
+        {tr("Chat uses Groq or Cloudflare Workers AI. Review your voice transcript before sending.")}
       </p>
     </section>
   );

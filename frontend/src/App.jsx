@@ -376,6 +376,7 @@ export default function App() {
               setDishes(event.suggestions);
             if (event.preview) setPreview(event.preview);
             if (event.order) setNotice("Your order is placed.");
+            if (event.provider_status) setSystem(s => ({...s, providers: event.provider_status}));
           }
           setMessages((m) =>
             m.map((item) =>
@@ -386,6 +387,8 @@ export default function App() {
                     content: answer || "Checking your preferences…",
                     trace: [...trace],
                     engine: event.engine,
+                    tokens: event.tokens,
+                    usage: event.usage,
                   }
                 : item,
             ),
@@ -518,7 +521,7 @@ export default function App() {
       {signed && <div className="preference-strip" role="status">
         <span><Leaf size={14}/> {profile.diet}</span><span>{getLanguage() === "hi" ? "एलर्जी" : "Allergies"}: {profile.allergens.join(", ") || (getLanguage() === "hi" ? "कोई दर्ज नहीं" : "none recorded")}</span>
         <span>{money(profile.budget * 100)}</span>
-        {system && <span>MySQL: {system.database || "connected"} · Ollama: {system.configured ? "ready" : "unavailable"} · {system.model}</span>}
+        {system && <span>{system.database || "Database"} · Groq → Cloudflare Workers AI</span>}
         {!group && cart && <button className="secondary" disabled={chatBusy || busy} onClick={() => setModal("resetPreferences")}>{tr("Reset order preferences")}</button>}
       </div>}
       <main className="main">
@@ -1299,7 +1302,7 @@ function ProfileForm({
         <summary>{tr("Server status")}</summary>
         <p>
           {tr("AI:")}
-          {system?.agent_mode === "rules" ? "Test workflow" : system?.configured ? "Ollama ready" : "Ollama/model unavailable"}
+          {system?.agent_mode === "rules" ? "Test workflow" : "Groq with Cloudflare Workers AI fallback"}
           <br />
           {tr("Model:")}
           {system?.model}
@@ -1308,6 +1311,11 @@ function ProfileForm({
           {system?.catalogue?.source || "demo"}
         </p>
       </details>
+      {system?.providers && <div className="provider-status">{Object.entries(system.providers).map(([name, status]) => <p key={name}>
+        <strong>{name === "groq" ? "Groq" : "Cloudflare Workers AI"}</strong>: {status.configured ? (status.last_error || "configured; live access checked on use") : "credentials missing"}
+        {status.retry_in_seconds > 0 && <span> · retry eligible in about {status.retry_in_seconds}s after last status update</span>}
+        <small> {status.model}</small>
+      </p>)}</div>}
       <div className="profile-actions">
         <button onClick={onForget}>{tr("Clear chat memory")}</button>
         <button onClick={onLogout}>

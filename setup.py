@@ -48,7 +48,7 @@ def env_bootstrap():
         if found:
             os.execv(found, [found, str(ROOT / "setup.py"), *sys.argv[1:]])
         raise SystemExit(
-            "Install Python 3.11, 3.12 or 3.13, then run this command again. Python 3.15 is not tested with local speech/model packages."
+            "Install Python 3.11, 3.12 or 3.13, then run this command again. Python 3.15 is not tested with these packages."
         )
     if PYTHON.exists():
         existing = subprocess.run(
@@ -85,111 +85,30 @@ def install():
 
 
 def configure_database(force=False):
-    from sqlalchemy import create_engine, text
-    from sqlalchemy.engine import make_url
-
     env = ROOT / ".env"
     if not env.exists():
         shutil.copyfile(ROOT / ".env.example", env)
+        env.chmod(0o600)
+        raise SystemExit("Created private .env. Fill in TIDB_HOST, TIDB_PORT, TIDB_USER, TIDB_PASSWORD, TIDB_DATABASE and the AI keys; then rerun python3 setup.py.")
     if os.name != "nt":
         env.chmod(0o600)
-    from backend.database import URL
-
-    url = make_url(URL)
-    print("Checking MySQL using backend/database.py…", flush=True)
-
-    def connect(url):
-        e = create_engine(
-            url,
-            connect_args={"connect_timeout": 5}
-            if url.drivername.startswith("mysql")
-            else {},
-        )
-        try:
-            with e.connect() as c:
-                c.execute(text("SELECT 1"))
-        finally:
-            e.dispose()
-
-    def code(exc):
-        return getattr(getattr(exc, "orig", None), "args", [None])[0]
-
-    def check_and_create():
-        try:
-            connect(url)
-        except Exception as exc:
-            if code(exc) != 1049:
-                raise
-            if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", url.database or ""):
-                raise SystemExit(
-                    "MYSQL_DATABASE must contain only letters, digits and underscores."
-                )
-            e = create_engine(
-                url._replace(database=None), connect_args={"connect_timeout": 5}
-            )
-            try:
-                with e.begin() as c:
-                    c.exec_driver_sql(
-                        f"CREATE DATABASE IF NOT EXISTS `{url.database}` CHARACTER SET utf8mb4"
-                    )
-            finally:
-                e.dispose()
-            connect(url)
-
     try:
-        check_and_create()
-        print("MySQL connected. No database questions needed.")
-        return
+        from backend.database import engine, DATABASE_PROVIDER
+        with engine.connect() as connection:
+            connection.exec_driver_sql("SELECT 1")
+        print(("TiDB Cloud (verified TLS)" if DATABASE_PROVIDER == "tidb" else "MySQL") + " connected.", flush=True)
     except Exception as exc:
-        error = exc
-
-    # Start only an existing local installation; never install/reinstall MySQL.
-    if (
-        code(error) in (2002, 2003)
-        and platform.system() == "Darwin"
-        and url.host in ("localhost", "127.0.0.1")
-        and url.port == 3306
-    ):
-        started = False
-        brew = shutil.which("brew")
-        if brew:
-            installed = subprocess.run(
-                [brew, "list", "--formula"], capture_output=True, text=True
-            )
-            formulas = installed.stdout.splitlines()
-            formula = next((f for f in formulas if f == "mysql"), None) or next(
-                (f for f in formulas if f.startswith("mysql@")), None
-            )
-            if formula:
-                print(f"Starting installed {formula}…", flush=True)
-                started = (
-                    subprocess.run([brew, "services", "start", formula]).returncode == 0
-                )
-        if not started:
-            native = Path("/usr/local/mysql/support-files/mysql.server")
-            command = shutil.which("mysql.server") or (
-                str(native) if native.exists() else None
-            )
-            if command:
-                started = subprocess.run([command, "start"]).returncode == 0
-        if started:
-            for _ in range(10):
-                time.sleep(1)
-                try:
-                    check_and_create()
-                    print("MySQL connected.")
-                    return
-                except Exception as exc:
-                    error = exc
-                    if code(error) not in (2002, 2003):
-                        break
-    if code(error) == 1045:
-        raise SystemExit(
-            "MySQL rejected the credentials. Set MYSQL_USER and MYSQL_PASSWORD in private .env to your EXISTING MySQL account, then run python setup.py again. Your password is not changed automatically."
-        )
-    raise SystemExit(
-        f"MySQL connection failed (error {code(error)}). Check MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD and MYSQL_DATABASE in .env and make sure your installed server is running."
-    )
+        code = getattr(getattr(exc, "orig", None), "args", [None])[0]
+        if code == 1049:
+            raise SystemExit("Database does not exist. Create the database named in TIDB_DATABASE in TiDB SQL Editor, then rerun setup. Existing MySQL data is not migrated automatically.")
+        if code == 1045:
+            raise SystemExit("Database authentication failed. Check the full TiDB username and password in private .env.")
+        if isinstance(exc, RuntimeError):
+            raise SystemExit(str(exc))
+        raise SystemExit("Database connection failed. Check private .env, the TiDB public endpoint/port, network access and CA certificate. Credentials are not printed.")
+    from backend.agent import provider_status
+    for name, status in provider_status().items():
+        print(name + ": " + ("credentials configured (not yet live-verified)" if status["configured"] else "credentials missing"))
 
 
 def frontend():
@@ -215,94 +134,6 @@ def frontend():
         subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=package, check=True)
         stamp.write_text(digest)
     subprocess.run([npm, "run", "build"], cwd=package, check=True)
-
-
-def ollama():
-    from dotenv import dotenv_values, set_key
-
-    values = dotenv_values(ROOT / ".env")
-    base = os.getenv("OLLAMA_URL", values.get("OLLAMA_URL", "http://127.0.0.1:11434"))
-    command = shutil.which("ollama")
-    if not command and platform.system() == "Darwin":
-        bundled = Path("/Applications/Ollama.app/Contents/Resources/ollama")
-        if bundled.exists():
-            command = str(bundled)
-        elif shutil.which("brew"):
-            run(["brew", "install", "ollama"])
-            command = shutil.which("ollama")
-
-    def models():
-        with urllib.request.urlopen(base + "/api/tags", timeout=3) as r:
-            return [m["name"] for m in json.load(r).get("models", [])]
-
-    try:
-        available = models()
-    except Exception:
-        if command:
-            if platform.system() == "Darwin":
-                opened = subprocess.run(
-                    ["open", "-a", "Ollama"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                if opened.returncode:
-                    subprocess.Popen(
-                        [command, "serve"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-            else:
-                subprocess.Popen(
-                    [command, "serve"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            available = []
-            for _ in range(10):
-                time.sleep(1)
-                try:
-                    available = models()
-                    break
-                except Exception:
-                    pass
-        else:
-            available = []
-    model = os.getenv("OLLAMA_MODEL", values.get("OLLAMA_MODEL", "qwen3.5:4b"))
-    try:
-        if model not in available:
-            print("Downloading local AI model once:", model, flush=True)
-            request = urllib.request.Request(
-                base + "/api/pull",
-                data=json.dumps({"model": model, "stream": True}).encode(),
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(request, timeout=1800) as response:
-                previous = ""
-                for line in response:
-                    event = json.loads(line)
-                    if event.get("error"):
-                        raise RuntimeError(event["error"])
-                    status = event.get("status", "")
-                    if status != previous:
-                        print(status, flush=True)
-                        previous = status
-        print("Loading local AI into memory…", flush=True)
-        request = urllib.request.Request(
-            base + "/api/generate",
-            data=json.dumps(
-                {"model": model, "prompt": "", "stream": False, "keep_alive": "30m"}
-            ).encode(),
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(request, timeout=180) as response:
-            json.load(response)
-        print("Local AI ready.")
-    except Exception as exc:
-        print(
-            "Ollama could not start/download:",
-            str(exc),
-            "\nChat will explain the local model error. Manual browsing remains available.",
-        )
 
 
 def voice_setup():
@@ -334,7 +165,7 @@ def main():
     parser.add_argument(
         "--no-models",
         action="store_true",
-        help="Skip AI/speech downloads for diagnostic checks",
+        help="Skip optional speech-model download",
     )
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
@@ -342,8 +173,7 @@ def main():
     install()
     configure_database(args.configure_db)
     frontend()
-    if not args.no_models:
-        ollama()
+    if args.voice and not args.no_models:
         voice_setup()
     if args.check:
         print("Setup checks finished.")

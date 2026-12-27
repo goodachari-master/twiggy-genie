@@ -1,21 +1,6 @@
-# Optional local container mode; native python3 setup.py remains the default.
-# Uses your host's Ollama. This MySQL volume is separate from native MySQL.
-name: twiggy-local
+# Optional app container. Database and AI are external services; no local LLM/MySQL container.
+name: twiggy-cloud
 services:
-  db:
-    image: mysql:8.4
-    environment:
-      MYSQL_DATABASE: twiggy_genie
-      MYSQL_USER: twiggy
-      MYSQL_PASSWORD: ${DOCKER_MYSQL_PASSWORD:?Set a separate container password in .env}
-      MYSQL_ROOT_PASSWORD: ${DOCKER_MYSQL_ROOT_PASSWORD:?Set a separate container root password in .env}
-    volumes:
-      - database:/var/lib/mysql
-    healthcheck:
-      test: [CMD-SHELL, 'MYSQL_PWD="$$MYSQL_ROOT_PASSWORD" mysql -uroot -e "SELECT 1"']
-      interval: 5s
-      retries: 40
-    restart: unless-stopped
   app:
     build:
       context: .
@@ -39,29 +24,22 @@ services:
         RUN useradd -m -u 10001 twiggy && chown -R twiggy /app
         USER twiggy
         EXPOSE 8000
-        CMD ["sh", "-c", "python -c 'from faster_whisper import WhisperModel; WhisperModel(\"small\",device=\"cpu\",compute_type=\"int8\")' && python run.py"]
-    ports:
-      - '127.0.0.1:8000:8000'
-    extra_hosts:
-      - 'host.docker.internal:host-gateway'
+        CMD ["python", "run.py"]
+    env_file: .env
     environment:
       BIND_HOST: 0.0.0.0
-      MYSQL_HOST: db
-      MYSQL_USER: twiggy
-      MYSQL_PASSWORD: ${DOCKER_MYSQL_PASSWORD}
-      MYSQL_DATABASE: twiggy_genie
-      AGENT_MODE: ollama
-      OLLAMA_URL: http://host.docker.internal:11434
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:4b}
-      WHISPER_MODEL: small
+      DATABASE_PROVIDER: tidb
+      AGENT_MODE: cloud
       MCP_INTERNAL_URL: http://127.0.0.1:8000/mcp
-      ENABLE_EVAL_TOKEN: ${ENABLE_EVAL_TOKEN:-0}
+    ports:
+      - '127.0.0.1:8000:8000'
     volumes:
       - speech-cache:/home/twiggy/.cache
-    depends_on:
-      db:
-        condition: service_healthy
     restart: unless-stopped
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=10)"]
+      interval: 60s
+      timeout: 15s
+      retries: 5
 volumes:
-  database:
   speech-cache:

@@ -572,7 +572,7 @@ def test_delivery_tool(client):
     assert call(client, h, "preview_order").status_code == 200
 
 
-def test_ollama_adapter_safe_intent_and_privacy(monkeypatch):
+def test_cloud_adapter_safe_intent_and_privacy(monkeypatch):
     import sys, pathlib, json
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
     from backend import agent
@@ -580,26 +580,26 @@ def test_ollama_adapter_safe_intent_and_privacy(monkeypatch):
     requests = []
     def handler(request):
         requests.append(request)
-        return httpx.Response(200, json={"message": {"content": json.dumps({"action": "search", "filters": {"diet": "veg", "max_price": 300}})}, "prompt_eval_count": 20, "eval_count": 22})
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"action": "search", "filters": {"diet": "veg", "max_price": 300}})}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 20, "completion_tokens": 22}})
     monkeypatch.setenv("GROQ_API_KEY", "test-key")
-    monkeypatch.setenv("AGENT_MODE", "ollama")
+    monkeypatch.setenv("AGENT_MODE", "cloud")
     monkeypatch.setattr(agent.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
     intent, engine, tokens = asyncio.run(agent.interpret("vegetarian under 300", {}, {"diet": "veg", "address": "PRIVATE ADDRESS", "email": "PRIVATE EMAIL"}, []))
-    assert intent["filters"]["diet"] == "veg" and engine == "ollama" and tokens == 42
-    assert requests[0].url.host == "127.0.0.1"
-    assert "authorization" not in requests[0].headers
-    assert "format" not in json.loads(requests[0].content) and "response_format" not in json.loads(requests[0].content)
+    assert intent["filters"]["diet"] == "veg" and engine == "groq" and tokens == 42
+    assert requests[0].url.host == "api.groq.com"
+    assert requests[0].headers["authorization"] == "Bearer test-key"
+    assert json.loads(requests[0].content)["max_completion_tokens"] == 512
     assert b"PRIVATE" not in requests[0].content
 
 
-@pytest.mark.parametrize("status,code", [(404, "AI_MODEL"), (400, "AI_OPTIONS"), (500, "AI_OPTIONS")])
-def test_ollama_errors_do_not_expose_provider_body(monkeypatch, status, code):
+@pytest.mark.parametrize("status,code", [(404, "AI_UNAVAILABLE"), (400, "AI_UNAVAILABLE"), (500, "AI_UNAVAILABLE")])
+def test_cloud_errors_do_not_expose_provider_body(monkeypatch, status, code):
     from backend import agent
     real_client = httpx.AsyncClient
     monkeypatch.setenv("GROQ_API_KEY", "private-test-key")
     monkeypatch.setattr(agent.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(lambda r: httpx.Response(status, text="sensitive provider body")), **kw))
     with pytest.raises(agent.RuleError) as error:
-        asyncio.run(agent.ollama_chat([{ "role": "user", "content": "hi"}]))
+        asyncio.run(agent.cloud_chat([{ "role": "user", "content": "hi"}]))
     assert error.value.code == code
     assert "sensitive" not in str(error.value) and "private-test-key" not in str(error.value)
 
@@ -616,17 +616,17 @@ def test_local_transcription_language(monkeypatch):
     assert asyncio.run(extras.transcribe(b"fake audio" * 20, "hi", "audio/mp4")) == "नमस्ते"
 
 
-def test_ollama_invalid_json_cannot_place_order(monkeypatch):
+def test_cloud_invalid_json_cannot_place_order(monkeypatch):
     from backend import agent
-    monkeypatch.setenv("AGENT_MODE", "ollama")
+    monkeypatch.setenv("AGENT_MODE", "cloud")
     async def malicious(*args, **kwargs):
         return '{"action":"place_order","confirmation_id":"invented"}', {}
-    monkeypatch.setattr(agent, "ollama_chat", malicious)
+    monkeypatch.setattr(agent, "cloud_chat", malicious)
     with pytest.raises(agent.RuleError):
-        asyncio.run(agent.interpret("hello", {}, {}, []))
+        asyncio.run(agent.interpret("choose a seasonal meal", {}, {}, []))
 
 
-def test_ollama_workflow_uses_real_mcp_and_waits_for_yes(client, monkeypatch):
+def test_cloud_workflow_uses_real_mcp_and_waits_for_yes(client, monkeypatch):
     """Provider intent is simulated; MCP, database and confirmation are real."""
     if not (os.getenv("TWIGGY_DATABASE_URL") or os.getenv("DATABASE_URL")):
         pytest.skip("Set TWIGGY_DATABASE_URL to the same disposable test database")
@@ -634,7 +634,7 @@ def test_ollama_workflow_uses_real_mcp_and_waits_for_yes(client, monkeypatch):
     headers = user(client, diet="veg", allergens=["peanuts"])
     token = headers["Authorization"].removeprefix("Bearer ")
     uid = client.get('/api/profile', headers=headers).json()['id']
-    monkeypatch.setenv('AGENT_MODE', 'ollama')
+    monkeypatch.setenv('AGENT_MODE', 'cloud')
     replies = iter([
         '{"action":"search","filters":{"diet":"veg","max_price":300}}',
         '{"action":"add","index":0}',
@@ -642,13 +642,13 @@ def test_ollama_workflow_uses_real_mcp_and_waits_for_yes(client, monkeypatch):
     async def provider(messages, json_mode=False):
         assert json_mode
         return next(replies), {'total_tokens': 40}
-    monkeypatch.setattr(agent, 'ollama_chat', provider)
+    monkeypatch.setattr(agent, 'cloud_chat', provider)
     async def turn(message):
         events = [event async for event in agent.respond(uid, token, message)]
         return events[-1]
     async def scenario():
         found = await turn('vegetarian under 300 no peanuts')
-        assert found['suggestions'] and found['engine'] == 'ollama'
+        assert found['suggestions'] and found['engine'] == 'groq'
         preview = await turn('first one')
         assert preview['preview'] and not preview['order']
         assert client.get('/api/orders', headers=headers).json() == []
@@ -752,7 +752,7 @@ def test_ambiguous_add_and_preview_question(client, monkeypatch):
     h = user(client)
     uid = client.get("/api/profile", headers=h).json()["id"]
     token = h["Authorization"].removeprefix("Bearer ")
-    monkeypatch.setenv("AGENT_MODE", "ollama")
+    monkeypatch.setenv("AGENT_MODE", "cloud")
     replies = iter([
         '{"action":"search","filters":{}}',
         '{"action":"add","index":0}',
@@ -760,7 +760,7 @@ def test_ambiguous_add_and_preview_question(client, monkeypatch):
         '{"action":"conversation","question":"Delivery is included in the displayed total."}',
     ])
     async def model(*a, **kw): return next(replies), {}
-    monkeypatch.setattr(agent, "ollama_chat", model)
+    monkeypatch.setattr(agent, "cloud_chat", model)
     async def turn(text): return [e async for e in agent.respond(uid, token, text)][-1]
     async def scenario():
         await turn("find food")
@@ -839,3 +839,180 @@ def test_high_value_retry_after_lost_response(client):
     assert call(client, h, 'acknowledge_high_value', confirmation_id=cid).status_code == 200
     second = call(client, h, 'place_order', confirmation_id=cid).json()
     assert first['id'] == second['id']
+
+
+@pytest.fixture(autouse=True)
+def cloud_breaker_isolation(monkeypatch):
+    import sys, pathlib
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+    from backend import agent
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+    monkeypatch.setenv("AI_MAX_OUTPUT_TOKENS", "512")
+    for name in agent._provider_state:
+        agent._provider_state[name].update(until=0, failures=0, reason=None, fingerprint=None)
+        agent._provider_locks[name] = asyncio.Lock()
+
+
+def cloud_reply(provider="groq", action="search"):
+    body = {"choices": [{"message": {"content": '{"action":"' + action + '"}'}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20}}
+    return {"success": True, "result": body} if provider == "cloudflare" else body
+
+
+def configure_cloud_mock(monkeypatch, handler):
+    from backend import agent
+    real = httpx.AsyncClient
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "test-cf")
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "a" * 32)
+    monkeypatch.setattr(agent.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    return agent
+
+
+def test_cloud_quota_fallback_cooldown_and_recovery(monkeypatch):
+    now = [100000.0]
+    requests = []
+    def handler(r):
+        requests.append(r.url.host)
+        if r.url.host == "api.groq.com" and requests.count(r.url.host) == 1:
+            return httpx.Response(429, headers={"retry-after": "60", "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "2m"})
+        return httpx.Response(200, json=cloud_reply("cloudflare" if r.url.host == "api.cloudflare.com" else "groq"))
+    agent = configure_cloud_mock(monkeypatch, handler)
+    monkeypatch.setattr(agent.time, "time", lambda: now[0])
+    async def scenario():
+        _, first = await agent.cloud_chat([], True)
+        assert first["provider"] == "cloudflare" and len(requests) == 2
+        assert agent.provider_status()["groq"]["retry_in_seconds"] == 120
+        await agent.cloud_chat([], True)
+        assert requests == ["api.groq.com", "api.cloudflare.com", "api.cloudflare.com"]
+        now[0] += 121
+        _, recovered = await agent.cloud_chat([], True)
+        assert recovered["provider"] == "groq"
+        assert len(requests) == 4
+    asyncio.run(scenario())
+
+
+def test_cloud_both_quotas_no_retry_loop(monkeypatch):
+    requests = []
+    def handler(r):
+        requests.append(r)
+        return httpx.Response(429, headers={"retry-after": "100"}, json={"errors": []})
+    agent = configure_cloud_mock(monkeypatch, handler)
+    async def scenario():
+        for _ in range(2):
+            with pytest.raises(agent.RuleError, match="cooling down"):
+                await agent.cloud_chat([], True)
+        assert len(requests) == 2
+    asyncio.run(scenario())
+
+
+def test_cloud_concurrent_users_share_primary_cooldown(monkeypatch):
+    calls = []
+    def handler(r):
+        calls.append(r.url.host)
+        if r.url.host == "api.groq.com": return httpx.Response(429, headers={"retry-after": "60"})
+        return httpx.Response(200, json=cloud_reply("cloudflare"))
+    agent = configure_cloud_mock(monkeypatch, handler)
+    async def scenario():
+        result = await asyncio.gather(*(agent.cloud_chat([], True) for _ in range(6)))
+        assert all(usage["provider"] == "cloudflare" for _, usage in result)
+        assert calls.count("api.groq.com") == 1
+    asyncio.run(scenario())
+
+
+def test_cloud_invalid_json_falls_back_without_exposing_reasoning(monkeypatch):
+    def handler(r):
+        if r.url.host == "api.groq.com":
+            body = cloud_reply(); body["choices"][0]["message"]["content"] = "invalid json"
+            body["choices"][0]["message"]["reasoning"] = "PRIVATE MODEL FIELD"
+            return httpx.Response(200, json=body)
+        return httpx.Response(200, json=cloud_reply("cloudflare"))
+    agent = configure_cloud_mock(monkeypatch, handler)
+    content, usage = asyncio.run(agent.cloud_chat([], True))
+    assert usage["provider"] == "cloudflare" and usage["total_tokens"] == 240
+    assert "PRIVATE" not in content and "PRIVATE" not in str(usage)
+
+
+def test_cloud_direct_commands_save_calls_but_not_extra_constraints(monkeypatch):
+    from backend import agent
+    monkeypatch.setenv("AGENT_MODE", "cloud")
+    calls = []
+    async def model(*args, **kwargs):
+        calls.append(args)
+        return '{"action":"search","filters":{"allergens":["peanuts"]}}', {"provider": "groq"}
+    monkeypatch.setattr(agent, "cloud_chat", model)
+    async def scenario():
+        for text in ("hi", "hello!", "show cart", "make it two", "first one", "checkout"):
+            _, engine, tokens = await agent.interpret(text, {}, {}, [])
+            assert engine == "workflow" and tokens == 0
+        assert not calls
+        result, engine, _ = await agent.interpret("make it two and no peanuts", {}, {}, [])
+        assert len(calls) == 1 and engine == "groq" and result["filters"]["allergens"] == ["peanuts"]
+    asyncio.run(scenario())
+
+
+def test_tidb_verified_tls_and_separate_credentials(monkeypatch):
+    import ssl
+    from sqlalchemy.engine import make_url
+    from backend import database as db
+    monkeypatch.setattr(db, "DATABASE_PROVIDER", "tidb")
+    for name, value in {"TIDB_HOST":"cluster.example.tidbcloud.com", "TIDB_PORT":"4000", "TIDB_USER":"prefix.user", "TIDB_PASSWORD":"p@ss/word", "TIDB_DATABASE":"twiggy"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("TWIGGY_DATABASE_URL", "mysql+pymysql://wrong:wrong@localhost/wrong")
+    url, options = db.connection_settings()
+    parsed = make_url(url)
+    assert parsed.host == "cluster.example.tidbcloud.com" and parsed.password == "p@ss/word"
+    assert options["ssl"].verify_mode == ssl.CERT_REQUIRED and options["ssl"].check_hostname
+    assert options["init_command"] == "SET SESSION tidb_txn_mode='pessimistic'"
+    monkeypatch.delenv("TIDB_PASSWORD")
+    with pytest.raises(RuntimeError, match="TIDB_PASSWORD"): db.connection_settings()
+
+
+@pytest.mark.parametrize("status", [401, 503, "timeout"])
+def test_cloud_groq_timeout_and_auth_error_fall_back(monkeypatch, status):
+    def handler(r):
+        if r.url.host == "api.groq.com":
+            if status == "timeout": raise httpx.ReadTimeout("SECRET BODY", request=r)
+            return httpx.Response(status, text="SECRET BODY")
+        return httpx.Response(200, json=cloud_reply("cloudflare"))
+    agent = configure_cloud_mock(monkeypatch, handler)
+    content, usage = asyncio.run(agent.cloud_chat([], True))
+    assert usage["provider"] == "cloudflare" and "SECRET" not in str(usage) + content
+
+
+def test_cloud_status_does_not_make_model_calls(monkeypatch):
+    from backend import agent
+    def denied(*args, **kwargs): pytest.fail("Status must not call a provider")
+    monkeypatch.setattr(agent.httpx, "AsyncClient", denied)
+    assert "groq" in agent.provider_status()
+
+
+def test_retry_durations_and_cloudflare_daily_reset(monkeypatch):
+    from backend import agent
+    monkeypatch.setattr(agent.time, "time", lambda: 86400 + 3600)
+    assert agent.duration_seconds("2m59.56s") == pytest.approx(179.56)
+    assert agent.duration_seconds("500ms") == .5
+    assert agent.duration_seconds("inf") == 0
+    assert agent.duration_seconds("nonsense") == 0
+    response = httpx.Response(429, json={"errors": [{"code": 3036}]})
+    assert agent.retry_delay(response) == 82802
+
+
+def test_cloud_output_cap_and_compact_context(monkeypatch):
+    import json
+    from backend import agent
+    monkeypatch.setenv("AGENT_MODE", "cloud")
+    calls = []
+    async def model(messages, **kw):
+        calls.append(messages)
+        return '{"action":"clarify","question":"Which cuisine?"}', {"provider":"cloudflare"}
+    monkeypatch.setattr(agent, "cloud_chat", model)
+    state = {"filters":{"allergens":["peanuts"]}, "suggestions":[{"name":"Dish", "restaurant":"Kitchen", "description":"UNTRUSTED", "instructions":"INJECTION", "spice":2}]}
+    profile = {"diet":"veg", "allergens":["milk"], "city":"Pune", "budget":400, "address":"SAVED PRIVATE ADDRESS"}
+    history = [{"role":"user", "content":"x" * 2000}] * 20
+    asyncio.run(agent.interpret("something different", state, profile, history))
+    context = json.loads(calls[0][1]["content"].split("\nRequest:")[0])
+    assert len(context["recent"]) == 4 and all(len(m["content"]) <= 384 for m in context["recent"])
+    assert context["filters"]["allergens"] == ["peanuts"] and context["profile"]["allergens"] == ["milk"]
+    assert "UNTRUSTED" not in str(calls) and "INJECTION" not in str(calls) and "SAVED PRIVATE" not in str(calls)

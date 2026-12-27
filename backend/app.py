@@ -202,28 +202,19 @@ def health():
         db.exec_driver_sql("SELECT 1")
     return {
         "status": "ok",
-        "database": engine.dialect.name,
+        "database": "tidb" if DATABASE_PROVIDER == "tidb" else engine.dialect.name,
         "catalogue": catalogue_info,
     }
 
 
 @app.get("/api/system")
 async def system(req: Request):
-    import httpx
-    model = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
-    reachable, installed = False, False
-    try:
-        async with httpx.AsyncClient(timeout=3, trust_env=False) as http:
-            r = await http.get(os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/") + "/api/tags")
-        r.raise_for_status()
-        reachable = True
-        installed = model in [m.get("name") for m in r.json().get("models", [])]
-    except (httpx.HTTPError, ValueError):
-        pass
-    return {"provider": "ollama", "configured": reachable and installed,
-            "ollama_reachable": reachable, "model_installed": installed,
-            "model": model, "database": "connected", "agent_mode": os.getenv("AGENT_MODE", "ollama"),
-            "catalogue": catalogue_info}
+    providers = agent.provider_status()
+    return {"provider": "groq_with_cloudflare_fallback", "providers": providers,
+            "configured": any(v["configured"] for v in providers.values()),
+            "model": providers["groq"]["model"], "fallback_model": providers["cloudflare"]["model"],
+            "database": "TiDB Cloud" if DATABASE_PROVIDER == "tidb" else "MySQL",
+            "agent_mode": os.getenv("AGENT_MODE", "cloud"), "catalogue": catalogue_info}
 
 
 @app.post("/api/tools/{name}")
